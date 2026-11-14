@@ -1,18 +1,22 @@
 ; ============================================================================
-; spes.spes - SPES: 0/1 Sequence Field on Unchanged Physical Substrate
+; spes.spes - SPES Engine (M0-M4: Sandbox, Multi-Word, Self-Rep, Energy)
 ;
-; Multiple 0/1 sequences live in a 32-slot field (0x5000).
-; Every cycle, two 0/1 sequences collide (bitwise XOR/rotate) and the
-; resulting 0/1 sequence is executed directly by the CPU inside `arena`.
-; - Hardware Fault (IVT[2]) catches illegal/out-of-bounds 0/1 sequences.
-; - Host Timer (IVT[1], macOS SIGALRM) acts as energy cutoff for loops.
-; - Any keypress (except 'q' to quit) injects external 0/1 bits into the field.
+; Memory Map:
+;   0x0000 - 0x000F : IVT (0=sandbox_exit, 4=unused, 8=fault_handler)
+;   0x1000 - 0x1FFF : Kernel Engine (Protected from sandbox)
+;   0x2000 - 0x20FF : Execution Arena (L=4 words + SYSCALL exit at 0x2010)
+;   0x3000 - 0x3FFF : Read-only constants & messages
+;   0x4000 - 0x40FF : Kernel State Variables
+;   0x5000 - 0x53FF : field_mem (256 x 32-bit 0/1 sequences, sandbox R/W)
+;   0x5400 - 0x57FF : energy_map (256 x 32-bit slot energy, protected)
+;   0xE000 - 0xE7FC : Isolated Arena Stack
+;   0xEFFC          : Kernel Stack
 ; ============================================================================
 
 .org 0x0000
-    .word 0x0000                ; IVT[0]: SYSCALL (unused)
-    .word timer_irq_handler     ; IVT[1]: Energy cutoff (macOS SIGALRM)
-    .word fault_handler         ; IVT[2]: Hardware fault trap
+    .word sandbox_exit          ; IVT[0]: SYSCALL (clean sandbox exit)
+    .word 0x0000                ; IVT[1]: TIMER (unused)
+    .word fault_handler         ; IVT[2]: FAULT (sandbox violation / budget)
 
 .org 0x1000
 _start:
@@ -20,15 +24,34 @@ _start:
     LDI R1, msg_banner
     CALL puts
 
-    ; Seed PRNG with hardware TIMER_TICK
-    LDI R4, 0xF00C
-    LD R0, [R4]
-    ADDI R0, R0, 0x1357
+    ; Configure Hardware Sandbox Bounds (M1/M3)
+    LDI R4, 0xF018              ; ARENA_EXEC_MIN
+    LDI R5, 0x2000
+    ST [R4], R5
+    LDI R4, 0xF01C              ; ARENA_EXEC_MAX
+    LDI R5, 0x2020
+    ST [R4], R5
+    LDI R4, 0xF020              ; ARENA_WRITE_MIN
+    LDI R5, 0x5000
+    ST [R4], R5
+    LDI R4, 0xF024              ; ARENA_WRITE_MAX
+    LDI R5, 0x53FF
+    ST [R4], R5
+    LDI R4, 0xF02C              ; ARENA_ALLOW_IO = 0
+    LDI R5, 0
+    ST [R4], R5
+
+    ; Seed PRNG deterministically (M0/M4)
     LDI R1, prng_state
+    LDI R0, 0x2468              ; Fixed non-zero seed for deterministic replay
+    LDI R2, 16
+    SHL R0, R0, R2
+    ADDI R0, R0, 0x1357
     ST [R1], R0
 
-    LDI R1, gen_count
+    ; Reset counters
     LDI R0, 0
+    LDI R1, gen_count
     ST [R1], R0
     LDI R1, surv_count
     ST [R1], R0
@@ -37,144 +60,478 @@ _start:
     LDI R1, in_arena
     ST [R1], R0
 
+    ; Initialize 256-slot field_mem and energy_map
+    CALL init_field
+
+; ============================================================================
+; Main Field Evolution Loop
+; ============================================================================
 field_loop:
-    ; Check external 0/1 input (UART)
-    LDI R4, 0xF008
-    LD R3, [R4]
-    CMPI R3, 0
-    JEQ no_input
+    CALL ingest_external_bits
 
-    LDI R4, 0xF004
-    LD R3, [R4]
-    CMPI R3, 'q'
-    JEQ halt_spes
-
-    ; Perturb field[0] with external 8-bit 0/1 input
-    LDI R4, field_mem
-    LD R5, [R4]
-    XOR R5, R5, R3
-    ST [R4], R5
-
-no_input:
     ; Increment generation
     LDI R4, gen_count
     LD R5, [R4]
     ADDI R5, R5, 1
     ST [R4], R5
 
-    ; Pick index i (0..31)
+    CALL select_pair
+    CALL collide_sequences
+    CALL run_arena
+    CALL commit_or_discard
+    CALL update_energy
+    CALL report_status
+    JMP field_loop
+
+; ============================================================================
+; init_field: Seed 256 words of field_mem & set energy_map[0..255] = 100
+; ============================================================================
+init_field:
+    LDI R6, 0                   ; index 0..255
+if_loop:
     CALL next_rand
-    LDI R1, 31
-    AND R6, R0, R1              ; R6 = i
-
-    ; Pick index j (0..31)
-    CALL next_rand
-    LDI R1, 31
-    AND R7, R0, R1              ; R7 = j
-
-    ; Pick target slot k (0..31)
-    CALL next_rand
-    LDI R1, 31
-    AND R8, R0, R1              ; R8 = k
-
-    ; Load A = field[i], B = field[j]
-    LDI R2, 4
-    LDI R3, field_mem
-
-    MUL R4, R6, R2
-    ADD R4, R4, R3
-    LD R9, [R4]                 ; R9 = A
-
-    MUL R4, R7, R2
-    ADD R4, R4, R3
-    LD R10, [R4]                ; R10 = B
-
-    ; Bit-level interaction: rotate R9 by 3 and XOR with R10
+    ; Mix structured bit patterns into every 4th word so viable instructions appear early
     LDI R1, 3
-    SHL R11, R9, R1
-    LDI R1, 29
-    SHR R12, R9, R1
-    OR R11, R11, R12
-    XOR R11, R11, R10           ; R11 = new 0/1 sequence
+    AND R2, R6, R1
+    CMPI R2, 0
+    JNE if_store
+    LDI R1, 0x1044
+    LDI R2, 16
+    SHL R1, R1, R2
+    XOR R0, R0, R1
+if_store:
+    LDI R2, 4
+    MUL R3, R6, R2
+    LDI R4, field_mem
+    ADD R4, R4, R3
+    ST [R4], R0
 
-    ; Prepare arena: [R11, RET (0x70000000)]
-    LDI R4, arena
-    ST [R4], R11
-    LDI R5, 0x7000
+    LDI R4, energy_map
+    ADD R4, R4, R3
+    LDI R5, 100
+    ST [R4], R5
+
+    ADDI R6, R6, 1
+    CMPI R6, 256
+    JNE if_loop
+    RET
+
+; ============================================================================
+; ingest_external_bits: Non-blocking external 0/1 stream input (M4)
+; ============================================================================
+ingest_external_bits:
+    LDI R4, 0xF008              ; UART_STATUS
+    LD R3, [R4]
+    CMPI R3, 0
+    JEQ ie_done
+
+    LDI R4, 0xF004              ; UART_RX
+    LD R3, [R4]
+    CMPI R3, 'q'
+    JEQ halt_spes
+
+    ; Find lowest-energy slot and perturb with external 8-bit 0/1 pattern
+    CALL find_min_energy_slot   ; R0 = index 0..252
+    LDI R2, 4
+    MUL R1, R0, R2
+    LDI R4, field_mem
+    ADD R4, R4, R1
+    LD R5, [R4]
+    LDI R6, 8
+    SHL R5, R5, R6
+    OR R5, R5, R3
+    ST [R4], R5
+
+    LDI R4, energy_map
+    ADD R4, R4, R1
+    LDI R5, 100
+    ST [R4], R5
+ie_done:
+    RET
+
+; ============================================================================
+; select_pair: Choose source blocks i, j and lowest-energy target k (0..252)
+; ============================================================================
+select_pair:
+    CALL next_rand
+    LDI R1, 255
+    AND R0, R0, R1
+    CMPI R0, 253
+    JLT sp_i_ok
+    ADDI R0, R0, -4
+sp_i_ok:
+    LDI R4, src_i
+    ST [R4], R0
+
+    CALL next_rand
+    LDI R1, 255
+    AND R0, R0, R1
+    CMPI R0, 253
+    JLT sp_j_ok
+    ADDI R0, R0, -4
+sp_j_ok:
+    LDI R4, src_j
+    ST [R4], R0
+
+    CALL find_min_energy_slot   ; R0 = target k (0..252)
+    LDI R4, dst_k
+    ST [R4], R0
+    RET
+
+find_min_energy_slot:
+    LDI R6, 0                   ; current idx
+    LDI R7, 0                   ; min idx
+    LDI R8, 0x7FFF              ; min energy
+fme_loop:
+    LDI R2, 4
+    MUL R3, R6, R2
+    LDI R4, energy_map
+    ADD R4, R4, R3
+    LD R5, [R4]
+    CMP R5, R8
+    JLT fme_new_min
+    JMP fme_next
+fme_new_min:
+    MOV R8, R5
+    MOV R7, R6
+fme_next:
+    ADDI R6, R6, 1
+    CMPI R6, 253                ; 0..252 valid 4-word starts
+    JNE fme_loop
+    MOV R0, R7
+    RET
+
+; ============================================================================
+; collide_sequences: Bitwise interaction of 4-word blocks i & j -> arena (M2)
+; ============================================================================
+collide_sequences:
+    LDI R4, src_i
+    LD R1, [R4]
+    LDI R2, 4
+    MUL R1, R1, R2
+    LDI R3, field_mem
+    ADD R8, R3, R1              ; R8 = &field_mem[i]
+
+    LDI R4, src_j
+    LD R1, [R4]
+    MUL R1, R1, R2
+    ADD R9, R3, R1              ; R9 = &field_mem[j]
+
+    LDI R10, arena              ; R10 = &arena[0]
+    LDI R0, 0                   ; byte offset 0, 4, 8, 12
+cs_loop:
+    ADD R4, R8, R0
+    LD R5, [R4]                 ; A[w]
+    ADD R4, R10, R0
+    ST [R4], R5                 ; arena[0..3] = A
+
+    ADD R4, R9, R0
+    LD R6, [R4]                 ; B[w]
+    ADD R4, R10, R0
+    ST [R4 + 16], R6            ; arena[4..7] = B
+
+    ADDI R0, R0, 4
+    CMPI R0, 16
+    JNE cs_loop
+
+    ; Rare 1-bit background mutation (1/8 probability)
+    CALL next_rand
+    LDI R1, 7
+    AND R2, R0, R1
+    CMPI R2, 0
+    JNE cs_no_mut
+
+    CALL next_rand
+    LDI R1, 7
+    AND R2, R0, R1              ; word 0..7
+    LDI R3, 4
+    MUL R2, R2, R3
+    LDI R10, arena
+    ADD R2, R10, R2
+    LD R5, [R2]
+    LDI R1, 31
+    AND R3, R0, R1              ; bit 0..31 (reusing R0 bits shifted)
+    LDI R4, 5
+    SHR R3, R0, R4
+    AND R3, R3, R1
+    LDI R4, 1
+    SHL R4, R4, R3
+    XOR R5, R5, R4
+    ST [R2], R5
+
+cs_no_mut:
+    ; Append SYSCALL (0x74000000) at arena + 32 (0x2020)
+    LDI R5, 0x7400
     LDI R1, 16
-    SHL R5, R5, R1              ; 0x70000000 = RET
-    ST [R4 + 4], R5
+    SHL R5, R5, R1
+    LDI R10, arena
+    ST [R10 + 32], R5
+    RET
 
-    ; Save SP and enter arena with watchdog enabled
+; ============================================================================
+; run_arena: Execute [A | B] at 0x2000..0x201F under ARENA_BUDGET=64 (M1-M3)
+; ============================================================================
+run_arena:
     LDI R4, saved_sp
     ST [R4], SP
-    LDI R4, saved_k
-    ST [R4], R8
-    LDI R4, saved_seq
-    ST [R4], R11
-
     LDI R4, in_arena
     LDI R5, 1
     ST [R4], R5
 
-    STI
-    CALL arena
+    ; Set up isolated arena stack (0xE7FC) with return trampoline 0x2020
+    LDI SP, 0xE7FC
+    LDI R5, 0x2020
+    ST [SP], R5
 
-    ; Survived cleanly!
-    CLI
+    ; Expose tape pointers & size in R12, R13, R14 (M3)
+    LDI R12, 0x2000             ; R12 = &A (arena[0])
+    LDI R13, 0x2010             ; R13 = &B (arena[4])
+    LDI R14, 32                 ; R14 = tape size in bytes
+
+    ; Clear general working regs R0..R11 before entering arena
+    LDI R0, 0
+    LDI R1, 0
+    LDI R2, 0
+    LDI R3, 0
+    LDI R6, 0
+    LDI R7, 0
+    LDI R8, 0
+    LDI R9, 0
+    LDI R10, 0
+    LDI R11, 0
+
+    ; Enable hardware sandbox with budget = 64 cycles & jump atomically to 0x2000
+    LDI R4, 0xF030              ; MMIO_ARENA_ENTER
+    LDI R5, 64
+    ST [R4], R5
+
+sandbox_exit:
+    ; Reached via SYSCALL at 0x2020 (sandbox already disabled by VM)
+    LDI R4, saved_sp
+    LD SP, [R4]
     LDI R4, in_arena
     LDI R5, 0
     ST [R4], R5
 
-    LDI R4, surv_count
-    LD R5, [R4]
-    ADDI R5, R5, 1
-    ST [R4], R5
+    LDI R4, 0xF028              ; MMIO_ARENA_REM
+    LD R0, [R4]
+    LDI R1, 64
+    SUB R1, R1, R0
+    LDI R4, used_cycles
+    ST [R4], R1
 
-    ; Write surviving 0/1 sequence into field[k]
-    LDI R4, saved_k
-    LD R8, [R4]
-    LDI R4, saved_seq
-    LD R11, [R4]
-    LDI R2, 4
-    MUL R4, R8, R2
-    LDI R3, field_mem
-    ADD R4, R4, R3
-    ST [R4], R11
-    JMP after_exec
+    LDI R4, last_status
+    LDI R5, 1
+    ST [R4], R5
+    RET
 
 fault_handler:
-timer_irq_handler:
-    CLI
+    LDI R4, 0xF014
+    LDI R5, 0
+    ST [R4], R5                 ; Ensure sandbox off
+
     LDI R4, in_arena
     LD R5, [R4]
     CMPI R5, 0
-    JEQ irq_ignore
+    JEQ halt_spes               ; Kernel fault -> halt safely
 
     LDI R5, 0
     ST [R4], R5
-
-    ; Restore clean kernel stack
     LDI R4, saved_sp
     LD SP, [R4]
 
-    LDI R4, fault_count
-    LD R5, [R4]
-    ADDI R5, R5, 1
+    LDI R4, 0xF028
+    LD R0, [R4]
+    LDI R1, 64
+    SUB R1, R1, R0
+    LDI R4, used_cycles
+    ST [R4], R1
+
+    LDI R4, last_status
+    LDI R5, 0
     ST [R4], R5
-    JMP after_exec
+    RET
 
-irq_ignore:
-    IRET
+; ============================================================================
+; commit_or_discard: Persist surviving [A' | B'] back to field_mem[i] & [j]
+; ============================================================================
+commit_or_discard:
+    LDI R4, last_status
+    LD R0, [R4]
+    CMPI R0, 0
+    JEQ cod_fault
 
-after_exec:
-    ; Print status every 16 generations (gen & 0x0F == 0)
+    LDI R4, surv_count
+    LD R1, [R4]
+    ADDI R1, R1, 1
+    ST [R4], R1
+
+    LDI R2, 4
+    LDI R4, arena
+
+    ; Copy arena[0..3] -> field_mem[i..i+3]
+    LDI R5, src_i
+    LD R1, [R5]
+    MUL R1, R1, R2
+    LDI R3, field_mem
+    ADD R3, R3, R1
+    LDI R0, 0
+cod_copy_i:
+    ADD R5, R4, R0
+    LD R6, [R5]
+    ADD R5, R3, R0
+    ST [R5], R6
+    ADDI R0, R0, 4
+    CMPI R0, 16
+    JNE cod_copy_i
+
+    ; Copy arena[4..7] -> field_mem[j..j+3]
+    LDI R5, src_j
+    LD R1, [R5]
+    MUL R1, R1, R2
+    LDI R3, field_mem
+    ADD R3, R3, R1
+    LDI R0, 0
+cod_copy_j:
+    ADD R5, R4, R0
+    LD R6, [R5 + 16]
+    ADD R5, R3, R0
+    ST [R5], R6
+    ADDI R0, R0, 4
+    CMPI R0, 16
+    JNE cod_copy_j
+    RET
+
+cod_fault:
+    LDI R4, fault_count
+    LD R1, [R4]
+    ADDI R1, R1, 1
+    ST [R4], R1
+    RET
+
+; ============================================================================
+; update_energy: Deduct used cycles & fault tax, reward surviving dst_k (M4)
+; ============================================================================
+update_energy:
+    LDI R4, used_cycles
+    LD R6, [R4]                 ; R6 = cycles used
+    LDI R4, last_status
+    LD R7, [R4]
+    CMPI R7, 0
+    JNE ue_cost_ready
+    ADDI R6, R6, 20             ; Fault tax
+ue_cost_ready:
+    ; Deduct from src_i and src_j (4 slots each)
+    LDI R4, src_i
+    LD R1, [R4]
+    MOV R2, R6
+    CALL deduct_block_energy
+
+    LDI R4, src_j
+    LD R1, [R4]
+    MOV R2, R6
+    CALL deduct_block_energy
+
+    ; If survived, replenish dst_k[0..3] to 100
+    CMPI R7, 1
+    JNE ue_done
+    LDI R4, dst_k
+    LD R1, [R4]
+    LDI R2, 4
+    MUL R1, R1, R2
+    LDI R3, energy_map
+    ADD R3, R3, R1
+    LDI R0, 0
+    LDI R5, 100
+ue_rew:
+    ADD R4, R3, R0
+    ST [R4], R5
+    ADDI R0, R0, 4
+    CMPI R0, 16
+    JNE ue_rew
+ue_done:
+    RET
+
+deduct_block_energy:
+    LDI R3, 4
+    MUL R1, R1, R3
+    LDI R4, energy_map
+    ADD R4, R4, R1
+    LDI R0, 0
+dbe_l:
+    ADD R5, R4, R0
+    LD R8, [R5]
+    SUB R8, R8, R2
+    CMPI R8, 0
+    JGT dbe_st
+    LDI R8, 0
+dbe_st:
+    ST [R5], R8
+    ADDI R0, R0, 4
+    CMPI R0, 16
+    JNE dbe_l
+    RET
+
+; ============================================================================
+; measure_entropy: Find most frequent 32-bit pattern in field_mem[0..255] (M3)
+; ============================================================================
+measure_entropy:
+    LDI R6, 0                   ; max_cnt
+    LDI R7, 0                   ; dom_seq
+    LDI R8, 0                   ; p = 0..255
+me_outer:
+    LDI R2, 4
+    MUL R3, R8, R2
+    LDI R4, field_mem
+    ADD R4, R4, R3
+    LD R9, [R4]                 ; candidate = field_mem[p]
+
+    LDI R10, 0                  ; cnt = 0
+    MOV R11, R8                 ; q = p..255
+me_inner:
+    MUL R3, R11, R2
+    LDI R4, field_mem
+    ADD R4, R4, R3
+    LD R12, [R4]
+    CMP R9, R12
+    JNE me_next_q
+    ADDI R10, R10, 1
+me_next_q:
+    ADDI R11, R11, 1
+    CMPI R11, 256
+    JNE me_inner
+
+    CMP R10, R6
+    JGT me_new_max
+    JMP me_next_p
+me_new_max:
+    MOV R6, R10
+    MOV R7, R9
+me_next_p:
+    ADDI R8, R8, 1
+    CMPI R8, 256
+    JNE me_outer
+
+    LDI R4, dom_count
+    ST [R4], R6
+    LDI R4, dom_seq
+    ST [R4], R7
+    RET
+
+; ============================================================================
+; report_status: Print snapshot every 10000 generations
+; ============================================================================
+report_status:
     LDI R4, gen_count
     LD R5, [R4]
-    LDI R1, 15
+    LDI R1, 4095                ; Every 4096 gens
     AND R0, R5, R1
     CMPI R0, 0
-    JNE field_loop
+    JNE rs_done
+
+    PUSH R5
+    CALL measure_entropy
+    POP R5
 
     LDI R1, msg_gen
     CALL puts
@@ -193,15 +550,22 @@ after_exec:
     LD R1, [R4]
     CALL print_uint
 
-    LDI R1, msg_sample
+    LDI R1, msg_dom
     CALL puts
-    LDI R4, field_mem
+    LDI R4, dom_count
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, msg_seq
+    CALL puts
+    LDI R4, dom_seq
     LD R1, [R4]
     CALL print_bin32
 
     LDI R1, '\n'
     CALL putc
-    JMP field_loop
+rs_done:
+    RET
 
 halt_spes:
     LDI R1, msg_halt
@@ -230,12 +594,19 @@ next_rand:
     RET
 
 ; ============================================================================
-; Execution Arena (separate from kernel code)
+; Execution Arena (0x2000..0x20FF)
 ; ============================================================================
 .org 0x2000
 arena:
     NOP
-    RET
+    NOP
+    NOP
+    NOP
+    NOP
+    NOP
+    NOP
+    NOP
+    SYSCALL
 
 ; ============================================================================
 ; Output Helpers
@@ -331,7 +702,7 @@ pu_dn:
     RET
 
 ; ============================================================================
-; Data & 0/1 Field (0x5000)
+; Read-Only Data
 ; ============================================================================
 .org 0x3000
 pow10:
@@ -348,67 +719,45 @@ pow10:
     .word 0
 
 msg_banner:
-    .asciz "=== SPES: 0/1 Sequence Field (Press any key to perturb, 'q' to quit) ===\n"
+    .asciz "=== SPES Field (M1 Sandbox + M2 Multi-Word + M3 Entropy + M4 Energy) ===\n"
 msg_gen:
     .asciz "Gen "
 msg_surv:
-    .asciz " | Survived: "
+    .asciz " | Surv: "
 msg_flt:
-    .asciz " | Faulted: "
-msg_sample:
-    .asciz " | Field[0]: "
+    .asciz " | Flt: "
+msg_dom:
+    .asciz " | Dom: "
+msg_seq:
+    .asciz "/256 | Seq: "
 msg_halt:
     .asciz "SPES halted.\n"
 
+; ============================================================================
+; Kernel State Variables (0x4000)
+; ============================================================================
 .org 0x4000
-prng_state:
-    .word 0
-gen_count:
-    .word 0
-surv_count:
-    .word 0
-fault_count:
-    .word 0
-in_arena:
-    .word 0
-saved_sp:
-    .word 0
-saved_k:
-    .word 0
-saved_seq:
-    .word 0
+prng_state:  .word 0
+gen_count:   .word 0
+surv_count:  .word 0
+fault_count: .word 0
+in_arena:    .word 0
+saved_sp:    .word 0
+last_status: .word 0
+used_cycles: .word 0
+src_i:       .word 0
+src_j:       .word 0
+dst_k:       .word 0
+dom_count:   .word 0
+dom_seq:     .word 0
 
+; ============================================================================
+; 0/1 Sequence Field (0x5000..0x53FF) & Energy Map (0x5400..0x57FF)
+; ============================================================================
 .org 0x5000
 field_mem:
-    .word 0x0C400001
-    .word 0x00000000
-    .word 0x10448000
-    .word 0x08000000
-    .word 0x14880001
-    .word 0x18884000
-    .word 0x20884000
-    .word 0x24884000
-    .word 0x28884000
-    .word 0x2C884001
-    .word 0x30884001
-    .word 0x34440000
-    .word 0x0C800002
-    .word 0x0CC00003
-    .word 0x10C48000
-    .word 0x0000000F
-    .word 0x0C400005
-    .word 0x1C884000
-    .word 0x20448000
-    .word 0x24448000
-    .word 0x28448000
-    .word 0x000000FF
-    .word 0x0C800001
-    .word 0x14440001
-    .word 0x1444FFFF
-    .word 0x38400000
-    .word 0x00000000
-    .word 0x0C400000
-    .word 0x10444000
-    .word 0x18444000
-    .word 0x28444000
-    .word 0x04000000
+    .space 1024
+
+.org 0x5400
+energy_map:
+    .space 1024

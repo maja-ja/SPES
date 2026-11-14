@@ -16,11 +16,22 @@
 #define IVT_FAULT   0x0008
 
 // MMIO Addresses
-#define MMIO_UART_TX     0xF000
-#define MMIO_UART_RX     0xF004
-#define MMIO_UART_STATUS 0xF008
-#define MMIO_TIMER_TICK  0xF00C
-#define MMIO_SYS_HALT    0xF010
+#define MMIO_UART_TX         0xF000
+#define MMIO_UART_RX         0xF004
+#define MMIO_UART_STATUS     0xF008
+#define MMIO_TIMER_TICK      0xF00C
+#define MMIO_SYS_HALT        0xF010
+#define MMIO_ARENA_BUDGET    0xF014
+#define MMIO_ARENA_EXEC_MIN  0xF018
+#define MMIO_ARENA_EXEC_MAX  0xF01C
+#define MMIO_ARENA_WRITE_MIN 0xF020
+#define MMIO_ARENA_WRITE_MAX 0xF024
+#define MMIO_ARENA_REM       0xF028
+#define MMIO_ARENA_ALLOW_IO  0xF02C
+#define MMIO_ARENA_ENTER     0xF030
+
+#define ARENA_STACK_MIN 0xE000
+#define ARENA_STACK_MAX 0xE7FC
 
 // Flags
 #define FLAG_Z  (1 << 0)
@@ -78,8 +89,19 @@ typedef struct {
     uint64_t ticks;
     bool running;
     bool faulted;
+    uint32_t arena_budget;
+    uint32_t arena_rem;
+    uint32_t arena_exec_min;
+    uint32_t arena_exec_max;
+    uint32_t arena_write_min;
+    uint32_t arena_write_max;
+    uint32_t arena_allow_io;
     uint8_t mem[MEM_SIZE];
 } VM;
+
+static inline bool is_arena_active(const VM *vm) {
+    return vm->arena_budget > 0;
+}
 
 static struct termios orig_termios;
 static bool termios_enabled = false;
@@ -126,6 +148,8 @@ static void trigger_fault(VM *vm, const char *kind, uint32_t addr) {
                        ((uint32_t)vm->mem[IVT_FAULT + 3] << 24);
     if (handler != 0) {
         vm->flags &= ~FLAG_IE;
+        vm->arena_rem = vm->arena_budget;
+        vm->arena_budget = 0;
         vm->pc = handler;
         vm->faulted = true;
         return;
@@ -133,6 +157,33 @@ static void trigger_fault(VM *vm, const char *kind, uint32_t addr) {
     fprintf(stderr, "\n[VM FAULT] %s: 0x%04X at PC=0x%04X\n", kind, addr, vm->pc);
     vm->running = false;
     vm->faulted = true;
+}
+
+static bool check_write_bounds(VM *vm, uint32_t addr, uint32_t size) {
+    if (!is_arena_active(vm)) return true;
+    if (addr == MMIO_UART_TX && vm->arena_allow_io != 0) return true;
+    if (addr >= 0xF000) {
+        trigger_fault(vm, "Sandbox MMIO write", addr);
+        return false;
+    }
+    if (addr > MEM_SIZE || size > MEM_SIZE - addr) {
+        trigger_fault(vm, "Sandbox write overflow", addr);
+        return false;
+    }
+    uint32_t end = addr + size - 1;
+    bool in_stack = (addr >= ARENA_STACK_MIN && end <= (ARENA_STACK_MAX + 3));
+    bool in_tape  = (vm->arena_exec_max > vm->arena_exec_min &&
+                     addr >= vm->arena_exec_min &&
+                     end < vm->arena_exec_max);
+    bool in_field = (vm->arena_write_max >= vm->arena_write_min &&
+                     vm->arena_write_max != 0 &&
+                     addr >= vm->arena_write_min &&
+                     end <= vm->arena_write_max);
+    if (!in_stack && !in_tape && !in_field) {
+        trigger_fault(vm, "Sandbox write violation", addr);
+        return false;
+    }
+    return true;
 }
 
 static uint32_t mem_read32(VM *vm, uint32_t addr) {
@@ -151,6 +202,12 @@ static uint32_t mem_read32(VM *vm, uint32_t addr) {
     if (addr == MMIO_TIMER_TICK) {
         return (uint32_t)(vm->ticks & 0xFFFFFFFF);
     }
+    if (addr == MMIO_ARENA_BUDGET) {
+        return vm->arena_budget;
+    }
+    if (addr == MMIO_ARENA_REM) {
+        return vm->arena_rem;
+    }
     if (addr + 3 >= MEM_SIZE) {
         trigger_fault(vm, "Read32 out of bounds", addr);
         return 0;
@@ -162,6 +219,7 @@ static uint32_t mem_read32(VM *vm, uint32_t addr) {
 }
 
 static void mem_write32(VM *vm, uint32_t addr, uint32_t val) {
+    if (!check_write_bounds(vm, addr, 4)) return;
     if (addr == MMIO_UART_TX) {
         putchar((char)(val & 0xFF));
         fflush(stdout);
@@ -169,6 +227,17 @@ static void mem_write32(VM *vm, uint32_t addr, uint32_t val) {
     }
     if (addr == MMIO_SYS_HALT) {
         if (val != 0) vm->running = false;
+        return;
+    }
+    if (addr == MMIO_ARENA_BUDGET)    { vm->arena_budget = val; return; }
+    if (addr == MMIO_ARENA_EXEC_MIN)  { vm->arena_exec_min = val; return; }
+    if (addr == MMIO_ARENA_EXEC_MAX)  { vm->arena_exec_max = val; return; }
+    if (addr == MMIO_ARENA_WRITE_MIN) { vm->arena_write_min = val; return; }
+    if (addr == MMIO_ARENA_WRITE_MAX) { vm->arena_write_max = val; return; }
+    if (addr == MMIO_ARENA_ALLOW_IO)  { vm->arena_allow_io = val; return; }
+    if (addr == MMIO_ARENA_ENTER) {
+        vm->arena_budget = (val > 0) ? (val + 1) : 0;
+        vm->pc = vm->arena_exec_min;
         return;
     }
     if (addr + 3 >= MEM_SIZE) {
@@ -193,6 +262,7 @@ static uint8_t mem_read8(VM *vm, uint32_t addr) {
 }
 
 static void mem_write8(VM *vm, uint32_t addr, uint8_t val) {
+    if (!check_write_bounds(vm, addr, 1)) return;
     if (addr == MMIO_UART_TX) {
         putchar((char)val);
         fflush(stdout);
@@ -230,8 +300,14 @@ static void update_cmp_flags(VM *vm, int32_t a, int32_t b) {
 
 static void vm_step(VM *vm) {
     vm->faulted = false;
-    // Check parasitic host timer interrupt (SIGALRM)
-    if ((vm->flags & FLAG_IE) && timer_irq_pending) {
+
+    if (is_arena_active(vm)) {
+        if ((vm->pc & 3) != 0 || vm->pc < vm->arena_exec_min || vm->pc > vm->arena_exec_max) {
+            trigger_fault(vm, "Sandbox PC out of bounds", vm->pc);
+            return;
+        }
+    } else if ((vm->flags & FLAG_IE) && timer_irq_pending) {
+        // Check parasitic host timer interrupt (SIGALRM) only outside sandbox
         timer_irq_pending = 0;
         uint32_t handler = mem_read32(vm, IVT_TIMER);
         if (handler != 0) {
@@ -244,7 +320,7 @@ static void vm_step(VM *vm) {
     }
 
     uint32_t inst = mem_read32(vm, vm->pc);
-    if (!vm->running) return;
+    if (!vm->running || vm->faulted) return;
 
     uint32_t op  = (inst >> 26) & 0x3F;
     uint32_t rd  = (inst >> 22) & 0x0F;
@@ -260,7 +336,11 @@ static void vm_step(VM *vm) {
         case OP_NOP:
             break;
         case OP_HLT:
-            vm->running = false;
+            if (is_arena_active(vm)) {
+                trigger_fault(vm, "HLT inside sandbox", vm->pc - 4);
+            } else {
+                vm->running = false;
+            }
             break;
         case OP_MOV:
             vm->r[rd] = vm->r[rs1];
@@ -347,6 +427,11 @@ static void vm_step(VM *vm) {
             uint32_t handler = mem_read32(vm, IVT_SYSCALL);
             if (handler == 0) {
                 trigger_fault(vm, "Unhandled SYSCALL", 0);
+            } else if (is_arena_active(vm)) {
+                vm->arena_rem = vm->arena_budget - 1;
+                vm->arena_budget = 0;
+                vm->flags &= ~FLAG_IE;
+                vm->pc = handler;
             } else {
                 push32(vm, vm->flags);
                 push32(vm, vm->pc);
@@ -355,6 +440,10 @@ static void vm_step(VM *vm) {
             break;
         }
         case OP_IRET: {
+            if (is_arena_active(vm)) {
+                trigger_fault(vm, "IRET inside sandbox", op);
+                break;
+            }
             uint32_t ret_pc = pop32(vm);
             uint32_t ret_fl = pop32(vm);
             if (!vm->faulted) {
@@ -364,14 +453,28 @@ static void vm_step(VM *vm) {
             break;
         }
         case OP_STI:
-            vm->flags |= FLAG_IE;
+            if (is_arena_active(vm)) {
+                trigger_fault(vm, "STI inside sandbox", op);
+            } else {
+                vm->flags |= FLAG_IE;
+            }
             break;
         case OP_CLI:
-            vm->flags &= ~FLAG_IE;
+            if (is_arena_active(vm)) {
+                trigger_fault(vm, "CLI inside sandbox", op);
+            } else {
+                vm->flags &= ~FLAG_IE;
+            }
             break;
         default:
             trigger_fault(vm, "Illegal opcode", op);
             break;
+    }
+
+    if (!vm->faulted && is_arena_active(vm)) {
+        if (--vm->arena_budget == 0) {
+            trigger_fault(vm, "Arena budget exhausted", vm->pc);
+        }
     }
 }
 
@@ -422,9 +525,8 @@ int main(int argc, char **argv) {
 
     while (vm->running) {
         vm_step(vm);
-        // Yield briefly when polling UART_STATUS to keep CPU usage low
-        if ((vm->ticks & 0xFFF) == 0) {
-            usleep(100);
+        if ((vm->ticks & 0x3FFFF) == 0) {
+            usleep(10);
         }
     }
 
