@@ -1,15 +1,15 @@
 ; ============================================================================
-; spes.spes - SPES Evolutionary 0/1 Field (M0-M5)
+; spes.spes - SPES Evolutionary 0/1 Field (M0-M20)
 ;
-; - 64 slots x 16 bytes = 1024 bytes (256 x 32-bit words) at 0x5000..0x53FF
-; - Seeded with 100% uniform random 0/1 bits from MMIO_SEED (0xF040)
-; - Bit-tape collision: [A (16B) | B (16B)] -> 32-byte circular tape
-;   Active bit-patterns (byte & 31):
+; - 16x16 toroidal grid = 256 slots x 16 bytes = 4096 bytes at 0x5000..0x5FFF
+; - Local 4-neighbor (N/S/E/W) bit-tape collisions on 32-byte circular tape
+; - Active opcodes (byte & 15):
 ;     0: H0--  1: H0++  2: H1--  3: H1++  4: *H0++  5: *H0--
-;     6: *H1=*H0  7: *H0=*H1  8: [  9: ]  (10..31: inert data / NOP)
-; - M3: Measures dominant 32-bit pattern across 256 words (Dom: N/256)
-; - M4: Slot energy accounting + external UART 0/1 stream ingestion
-; - M5: Peer FIFO 32-bit 0/1 exchange via MMIO_PEER_TX / MMIO_PEER_RX
+;     6: *H1=*H0  7: *H0=*H1  8: [  9: ]  (10..15: inert data / NOP)
+; - M5: Deterministic snapshot/resume ('q' halts resumably, 's' triggers save)
+; - M8/M9: Exact epoch cycle metering + silent fault categorization (L/R)
+; - M14/M20: 16x16 2D toroidal grid & ASCII wavefront visualization ('m')
+; - M15/M16: Real-time Shannon Entropy (H), bit 1s ratio (Ones%), Uniq species
 ; ============================================================================
 
 .org 0x0000
@@ -33,7 +33,7 @@ seed_ok:
     LDI R1, prng_state
     ST [R1], R0
 
-    ; Reset counters
+    ; Reset all counters
     LDI R0, 0
     LDI R1, gen_count
     ST [R1], R0
@@ -41,10 +41,19 @@ seed_ok:
     ST [R1], R0
     LDI R1, fault_count
     ST [R1], R0
+    LDI R1, flt_lb_cnt
+    ST [R1], R0
+    LDI R1, flt_rb_cnt
+    ST [R1], R0
     LDI R1, peer_rx_cnt
+    ST [R1], R0
+    LDI R1, epoch_cycles
+    ST [R1], R0
+    LDI R1, wave_stage
     ST [R1], R0
 
     CALL init_field
+    CALL measure_entropy
 
 field_loop:
     CALL ingest_external_bits
@@ -55,7 +64,7 @@ field_loop:
     ADDI R5, R5, 1
     ST [R4], R5
 
-    CALL select_pair
+    CALL select_pair_2d
     CALL collide_and_run
     CALL update_energy
     CALL export_peer_bits
@@ -63,7 +72,7 @@ field_loop:
     JMP field_loop
 
 ; ============================================================================
-; init_field: 100% uniform random 0/1 bits (256 words) + energy[0..63] = 100
+; init_field: 100% uniform random 0/1 bits (1024 words) + energy[0..255] = 100
 ; ============================================================================
 init_field:
     LDI R6, 0
@@ -75,7 +84,7 @@ if_w_loop:
     ADD R4, R4, R3
     ST [R4], R0
     ADDI R6, R6, 1
-    CMPI R6, 256
+    CMPI R6, 1024
     JNE if_w_loop
 
     LDI R6, 0
@@ -87,12 +96,12 @@ if_e_loop:
     ADD R4, R4, R3
     ST [R4], R5
     ADDI R6, R6, 1
-    CMPI R6, 64
+    CMPI R6, 256
     JNE if_e_loop
     RET
 
 ; ============================================================================
-; ingest_external_bits (M4): Read stdin/UART byte into lowest-energy slot
+; ingest_external_bits: Read UART byte; 'q'=quit, 's'=snapshot, 'm'=2D map
 ; ============================================================================
 ingest_external_bits:
     LDI R4, 0xF008
@@ -103,21 +112,23 @@ ingest_external_bits:
     LDI R4, 0xF004
     LD R3, [R4]
     CMPI R3, 'q'
-    JEQ halt_spes
+    JEQ quit_spes
+    CMPI R3, 's'
+    JEQ ieb_snap
+    CMPI R3, 'm'
+    JEQ ieb_map
 
-    CALL find_min_energy_slot   ; R0 = slot 0..63
+    CALL find_min_energy_slot   ; R0 = slot 0..255
     LDI R2, 16
     MUL R1, R0, R2
     LDI R4, field_mem
     ADD R4, R4, R1
-    ; Shift-mix external byte across slot's first word
     LD R5, [R4]
     LDI R6, 8
     SHL R5, R5, R6
     OR R5, R5, R3
     ST [R4], R5
 
-    ; Replenish slot energy
     LDI R2, 4
     MUL R1, R0, R2
     LDI R4, energy_map
@@ -125,6 +136,17 @@ ingest_external_bits:
     LDI R5, 100
     ST [R4], R5
 ieb_done:
+    RET
+
+ieb_snap:
+    LDI R4, 0xF044              ; MMIO_SNAP_SAVE
+    LDI R5, 1
+    ST [R4], R5
+    RET
+
+ieb_map:
+    CALL measure_entropy
+    CALL print_grid_map
     RET
 
 ; ============================================================================
@@ -136,7 +158,7 @@ ingest_peer_bits:
     CMPI R3, 0
     JEQ ipb_done
 
-    LDI R4, 0xF034              ; MMIO_PEER_RX (32-bit 0/1 sequence)
+    LDI R4, 0xF034              ; MMIO_PEER_RX
     LD R7, [R4]
 
     LDI R4, peer_rx_cnt
@@ -179,7 +201,7 @@ epb_done:
     RET
 
 ; ============================================================================
-; find_min_energy_slot -> R0 (0..63)
+; find_min_energy_slot -> R0 (0..255)
 ; ============================================================================
 find_min_energy_slot:
     LDI R6, 0
@@ -199,30 +221,57 @@ fme_m:
     MOV R7, R6
 fme_n:
     ADDI R6, R6, 1
-    CMPI R6, 64
+    CMPI R6, 256
     JNE fme_l
     MOV R0, R7
     RET
 
 ; ============================================================================
-; select_pair: Pick two distinct slots i, j in 0..63
+; select_pair_2d (M14): Pick cell i in 16x16 grid and 4-neighbor j (N/S/E/W)
 ; ============================================================================
-select_pair:
+select_pair_2d:
     CALL next_rand
-    LDI R1, 63
-    AND R0, R0, R1
+    LDI R1, 255
+    AND R6, R0, R1              ; i = 0..255
     LDI R4, src_i
-    ST [R4], R0
-    MOV R6, R0
+    ST [R4], R6
 
-    CALL next_rand
-    LDI R1, 63
-    AND R0, R0, R1
-    CMP R0, R6
-    JNE sp_j_ok
-    ADDI R0, R0, 1
-    AND R0, R0, R1
-sp_j_ok:
+    LDI R1, 15
+    AND R7, R6, R1              ; x = i & 15
+    LDI R2, 4
+    SHR R8, R6, R2
+    AND R8, R8, R1              ; y = (i >> 4) & 15
+
+    LDI R2, 8
+    SHR R0, R0, R2
+    LDI R2, 3
+    AND R0, R0, R2              ; dir = 0..3
+
+    CMPI R0, 0
+    JEQ sp_n
+    CMPI R0, 1
+    JEQ sp_s
+    CMPI R0, 2
+    JEQ sp_e
+    ; West: x = (x - 1) & 15
+    ADDI R7, R7, -1
+    AND R7, R7, R1
+    JMP sp_pack
+sp_n:
+    ADDI R8, R8, -1
+    AND R8, R8, R1
+    JMP sp_pack
+sp_s:
+    ADDI R8, R8, 1
+    AND R8, R8, R1
+    JMP sp_pack
+sp_e:
+    ADDI R7, R7, 1
+    AND R7, R7, R1
+sp_pack:
+    LDI R2, 4
+    SHL R8, R8, R2
+    OR R0, R8, R7
     LDI R4, src_j
     ST [R4], R0
     RET
@@ -284,15 +333,14 @@ car_load:
     STB [R2], R5
 
 car_run:
-    ; Execute tape_buf[0..31]:
-    ; R6 = PC (0..31), R7 = H0 (0..31), R8 = H1 (0..31), R9 = steps (0..256)
+    ; R6 = PC (0..31), R7 = H0 (0..31), R8 = H1 (0..31), R9 = steps (0..160)
     LDI R6, 0
     LDI R7, 0
     LDI R8, 16
     LDI R9, 0
     LDI R10, tape_buf
-    LDI R11, 31                 ; wrap mask
-    LDI R12, 1                  ; status = 1 (clean)
+    LDI R11, 31                 ; tape wrap mask
+    LDI R12, 1                  ; status = 1 (clean), 0 = fault
 
 tape_step:
     CMPI R6, 32
@@ -301,7 +349,7 @@ tape_step:
 ts_chk_steps:
     CMPI R9, 160
     JLT ts_fetch
-    JMP tape_done               ; max steps reached cleanly; keep copy
+    JMP tape_done               ; max steps reached cleanly; preserve copy
 
 ts_fetch:
     ADDI R9, R9, 1
@@ -389,13 +437,17 @@ op_jz:
     LDB R3, [R1]
     CMPI R3, 0
     JNE tape_next
-    ; Scan forward for matching ']' (9)
-    LDI R4, 1                   ; depth = 1
+    LDI R4, 1
 jz_scan:
     ADDI R6, R6, 1
     CMPI R6, 32
     JLT jz_ok
-    LDI R12, 0                  ; unmatched '[' -> fault
+    ; Silent fault M9: unmatched '['
+    LDI R4, flt_lb_cnt
+    LD R1, [R4]
+    ADDI R1, R1, 1
+    ST [R4], R1
+    LDI R12, 0
     JMP tape_done
 jz_ok:
     ADD R1, R10, R6
@@ -421,8 +473,7 @@ op_jnz:
     LDB R3, [R1]
     CMPI R3, 0
     JEQ tape_next
-    ; Scan backward for matching '[' (8)
-    LDI R4, 1                   ; depth = 1
+    LDI R4, 1
 jnz_scan:
     ADDI R6, R6, -1
     CMPI R6, 0
@@ -445,11 +496,21 @@ jnz_pop:
     JNE jnz_scan
     JMP tape_next
 jnz_fail:
-    LDI R12, 0                  ; unmatched ']' -> fault
+    ; Silent fault M9: unmatched ']'
+    LDI R4, flt_rb_cnt
+    LD R1, [R4]
+    ADDI R1, R1, 1
+    ST [R4], R1
+    LDI R12, 0
 
 tape_done:
     LDI R4, used_cycles
     ST [R4], R9
+    LDI R4, epoch_cycles
+    LD R1, [R4]
+    ADD R1, R1, R9
+    ST [R4], R1
+
     LDI R4, last_status
     ST [R4], R12
 
@@ -500,16 +561,18 @@ td_fault:
     RET
 
 ; ============================================================================
-; update_energy (M4)
+; update_energy
 ; ============================================================================
 update_energy:
     LDI R4, used_cycles
     LD R6, [R4]
     LDI R4, last_status
     LD R7, [R4]
+    LDI R2, 2
+    SHR R6, R6, R2              ; cost = used_cycles / 4 (0..40)
     CMPI R7, 0
     JNE ue_ok
-    ADDI R6, R6, 10
+    ADDI R6, R6, 20             ; extra fault penalty
 ue_ok:
     LDI R4, src_i
     LD R1, [R4]
@@ -528,7 +591,7 @@ update_slot_energy:
     SUB R4, R4, R6
     CMPI R7, 1
     JNE use_clamp
-    ADDI R4, R4, 40             ; Survival reward
+    ADDI R4, R4, 45             ; survival reward (+5 net at 160 cyc)
 use_clamp:
     CMPI R4, 0
     JGT use_hi
@@ -542,57 +605,307 @@ use_st:
     RET
 
 ; ============================================================================
-; measure_entropy (M3): Find dominant 32-bit 0/1 sequence across 256 words
+; log2_x100(R1 = c in 1..256) -> R0 = approx 100 * log2(c)
+; ============================================================================
+log2_x100:
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    LDI R2, 0
+    MOV R3, R1
+l2_bit:
+    LDI R4, 1
+    SHR R3, R3, R4
+    CMPI R3, 0
+    JEQ l2_got_b
+    ADDI R2, R2, 1
+    JMP l2_bit
+l2_got_b:
+    LDI R3, 1
+    SHL R3, R3, R2              ; 2^b
+    SUB R4, R1, R3              ; r = c - 2^b
+    LDI R5, 8
+    SHL R4, R4, R5
+    SHR R4, R4, R2              ; f256 in 0..255
+
+    LDI R5, 100
+    MUL R0, R2, R5              ; base = 100 * b
+    MUL R3, R4, R5
+    LDI R5, 8
+    SHR R3, R3, R5              ; lin = (f256 * 100) >> 8
+    ADD R0, R0, R3
+
+    LDI R5, 256
+    SUB R5, R5, R4
+    MUL R5, R5, R4
+    LDI R3, 35
+    MUL R5, R5, R3
+    LDI R3, 16
+    SHR R5, R5, R3              ; quad corr
+    ADD R0, R0, R5
+
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    RET
+
+; ============================================================================
+; measure_entropy (M15/M16):
+;   1) Build 32-bit signature per 16B cell in slot_sig[0..255]
+;   2) SWAR popcount across 1024 words -> Ones% (M15)
+;   3) Count unique species (M16), dominant cell (M3), Shannon H (M15)
 ; ============================================================================
 measure_entropy:
+    LDI R4, pop_m1
+    LD R8, [R4]                 ; 0x55555555
+    LDI R4, pop_m2
+    LD R9, [R4]                 ; 0x33333333
+    LDI R4, pop_m4
+    LD R10, [R4]                ; 0x0F0F0F0F
+    LDI R4, pop_mul
+    LD R11, [R4]                ; 0x01010101
+
+    LDI R12, 0                  ; total_ones
+    LDI R6, 0                   ; slot index 0..255
+me_sig_loop:
+    LDI R2, 16
+    MUL R3, R6, R2
+    LDI R4, field_mem
+    ADD R4, R4, R3              ; &field[slot]
+
+    ; Mix 4 words into signature in R7, and popcount each word
+    LDI R7, 0
+    LDI R5, 0                   ; byte off 0,4,8,12
+me_w_loop:
+    ADD R3, R4, R5
+    LD R1, [R3]
+
+    ; Signature mix: R7 = (R7 << 7 | R7 >> 25) ^ R1
+    LDI R2, 7
+    SHL R3, R7, R2
+    LDI R2, 25
+    SHR R0, R7, R2
+    OR R7, R3, R0
+    XOR R7, R7, R1
+
+    ; SWAR popcount of R1
+    LDI R2, 1
+    SHR R3, R1, R2
+    AND R3, R3, R8
+    SUB R1, R1, R3
+    LDI R2, 2
+    SHR R3, R1, R2
+    AND R1, R1, R9
+    AND R3, R3, R9
+    ADD R1, R1, R3
+    LDI R2, 4
+    SHR R3, R1, R2
+    ADD R1, R1, R3
+    AND R1, R1, R10
+    MUL R1, R1, R11
+    LDI R2, 24
+    SHR R1, R1, R2
+    ADD R12, R12, R1
+
+    ADDI R5, R5, 4
+    CMPI R5, 16
+    JNE me_w_loop
+
+    LDI R2, 4
+    MUL R3, R6, R2
+    LDI R4, slot_sig
+    ADD R4, R4, R3
+    ST [R4], R7
+
+    ADDI R6, R6, 1
+    CMPI R6, 256
+    JNE me_sig_loop
+
+    ; ones_pct = (total_ones * 100) >> 15
+    LDI R2, 100
+    MUL R12, R12, R2
+    LDI R2, 15
+    SHR R12, R12, R2
+    LDI R4, ones_pct
+    ST [R4], R12
+
+    ; Species aggregation across slot_sig[0..255]
     LDI R6, 0                   ; max_cnt
-    LDI R7, 0                   ; dom_seq
-    LDI R8, 0
+    LDI R7, 0                   ; dom_slot
+    LDI R11, 0                  ; uniq_cnt
+    LDI R12, 0                  ; ent_sum = sum(c * log2_x100(c))
+    LDI R8, 0                   ; i = 0..255
 me_o:
     LDI R2, 4
     MUL R3, R8, R2
-    LDI R4, field_mem
+    LDI R4, slot_sig
     ADD R4, R4, R3
-    LD R9, [R4]
-    LDI R10, 0
-    MOV R11, R8
-me_i:
-    MUL R3, R11, R2
-    LDI R4, field_mem
-    ADD R4, R4, R3
-    LD R12, [R4]
-    CMP R9, R12
-    JNE me_nq
-    ADDI R10, R10, 1
-me_nq:
-    ADDI R11, R11, 1
-    CMPI R11, 256
-    JNE me_i
+    LD R9, [R4]                 ; s_i
 
+    ; Check if seen before (k = 0..i-1)
+    LDI R5, 0
+me_seen:
+    CMP R5, R8
+    JEQ me_new
+    MUL R3, R5, R2
+    LDI R4, slot_sig
+    ADD R4, R4, R3
+    LD R0, [R4]
+    CMP R0, R9
+    JEQ me_skip
+    ADDI R5, R5, 1
+    JMP me_seen
+
+me_new:
+    ADDI R11, R11, 1            ; uniq_cnt++
+    LDI R10, 1                  ; cnt = 1
+    ADDI R5, R8, 1
+me_cnt:
+    CMPI R5, 256
+    JEQ me_cnt_done
+    MUL R3, R5, R2
+    LDI R4, slot_sig
+    ADD R4, R4, R3
+    LD R0, [R4]
+    CMP R0, R9
+    JNE me_cnt_nx
+    ADDI R10, R10, 1
+me_cnt_nx:
+    ADDI R5, R5, 1
+    JMP me_cnt
+
+me_cnt_done:
     CMP R10, R6
     JGT me_nm
-    JMP me_np
+    JMP me_ent
 me_nm:
     MOV R6, R10
-    MOV R7, R9
-me_np:
+    MOV R7, R8
+me_ent:
+    MOV R1, R10
+    CALL log2_x100              ; R0 = log2_x100(cnt)
+    MUL R0, R0, R10
+    ADD R12, R12, R0
+
+me_skip:
     ADDI R8, R8, 1
     CMPI R8, 256
     JNE me_o
 
     LDI R4, dom_count
     ST [R4], R6
-    LDI R4, dom_seq
+    LDI R4, dom_slot
     ST [R4], R7
+    LDI R4, uniq_count
+    ST [R4], R11
+
+    LDI R2, 4
+    MUL R3, R7, R2
+    LDI R4, slot_sig
+    ADD R4, R4, R3
+    LD R0, [R4]
+    LDI R4, dom_sig
+    ST [R4], R0
+
+    LDI R2, 16
+    MUL R3, R7, R2
+    LDI R4, field_mem
+    ADD R4, R4, R3
+    LD R0, [R4]
+    LDI R4, dom_seq
+    ST [R4], R0
+
+    ; shannon_x100 = 800 - (ent_sum >> 8)
+    LDI R2, 8
+    SHR R12, R12, R2
+    LDI R0, 800
+    SUB R0, R0, R12
+    CMPI R0, 0
+    JGT me_h_ok
+    LDI R0, 0
+me_h_ok:
+    LDI R4, shannon_x100
+    ST [R4], R0
     RET
 
 ; ============================================================================
-; report_status
+; print_grid_map (M20): Display 16x16 spatial wavefront ('#'=Dom, '+'=HiE, '.')
+; ============================================================================
+print_grid_map:
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    PUSH R6
+    PUSH R7
+
+    LDI R1, msg_map_hdr
+    CALL puts
+
+    LDI R4, dom_sig
+    LD R7, [R4]
+    LDI R5, 0                   ; y = 0..15
+pgm_y:
+    LDI R6, 0                   ; x = 0..15
+pgm_x:
+    LDI R2, 4
+    SHL R3, R5, R2
+    OR R3, R3, R6               ; slot = (y << 4) | x
+    MUL R3, R3, R2
+
+    LDI R4, slot_sig
+    ADD R4, R4, R3
+    LD R0, [R4]
+    CMP R0, R7
+    JNE pgm_chk_e
+    LDI R1, '#'
+    JMP pgm_emit
+pgm_chk_e:
+    LDI R4, energy_map
+    ADD R4, R4, R3
+    LD R0, [R4]
+    CMPI R0, 120
+    JGT pgm_hi
+    CMPI R0, 40
+    JLT pgm_lo
+    LDI R1, '.'
+    JMP pgm_emit
+pgm_hi:
+    LDI R1, '+'
+    JMP pgm_emit
+pgm_lo:
+    LDI R1, '_'
+pgm_emit:
+    CALL putc
+    ADDI R6, R6, 1
+    CMPI R6, 16
+    JNE pgm_x
+
+    LDI R1, '\n'
+    CALL putc
+    ADDI R5, R5, 1
+    CMPI R5, 16
+    JNE pgm_y
+
+    POP R7
+    POP R6
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    RET
+
+; ============================================================================
+; report_status (every 8192 generations)
 ; ============================================================================
 report_status:
     LDI R4, gen_count
     LD R5, [R4]
-    LDI R1, 4095
+    LDI R1, 8191
     AND R0, R5, R1
     CMPI R0, 0
     JNE rs_done
@@ -618,6 +931,34 @@ report_status:
     LD R1, [R4]
     CALL print_uint
 
+    LDI R1, msg_cyc
+    CALL puts
+    LDI R4, epoch_cycles
+    LD R1, [R4]
+    LDI R2, 13
+    SHR R1, R1, R2              ; avg cycles/gen over 8192 gens
+    CALL print_uint
+    LDI R0, 0
+    ST [R4], R0
+
+    LDI R1, msg_ones
+    CALL puts
+    LDI R4, ones_pct
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, msg_uniq
+    CALL puts
+    LDI R4, uniq_count
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, msg_ent
+    CALL puts
+    LDI R4, shannon_x100
+    LD R1, [R4]
+    CALL print_fixed2
+
     LDI R1, msg_peer
     CALL puts
     LDI R4, peer_rx_cnt
@@ -638,17 +979,55 @@ report_status:
 
     LDI R1, '\n'
     CALL putc
+
+    ; Auto-display 2D wavefront snapshot once at Dom >= 39 (M3) and Dom >= 128
+    LDI R4, wave_stage
+    LD R2, [R4]
+    LDI R4, dom_count
+    LD R3, [R4]
+    CMPI R2, 0
+    JNE rs_chk_w2
+    CMPI R3, 38
+    JGT rs_show_w1
+    JMP rs_done
+rs_show_w1:
+    LDI R4, wave_stage
+    LDI R0, 1
+    ST [R4], R0
+    CALL print_grid_map
+    JMP rs_done
+rs_chk_w2:
+    CMPI R2, 1
+    JNE rs_done
+    CMPI R3, 127
+    JGT rs_show_w2
+    JMP rs_done
+rs_show_w2:
+    LDI R4, wave_stage
+    LDI R0, 2
+    ST [R4], R0
+    CALL print_grid_map
 rs_done:
     RET
 
+; ============================================================================
+; Halts: fault_halt stops permanently; quit_spes halts cleanly & is resumable
+; ============================================================================
 fault_halt:
-halt_spes:
-    LDI R1, msg_halt
+    LDI R1, msg_fault
     CALL puts
     LDI R4, 0xF010
     LDI R5, 1
     ST [R4], R5
     HLT
+
+quit_spes:
+    LDI R1, msg_halt
+    CALL puts
+    LDI R4, 0xF010
+    LDI R5, 1
+    ST [R4], R5
+    JMP field_loop
 
 ; ============================================================================
 ; PRNG (xorshift32)
@@ -692,6 +1071,38 @@ ps_l:
 ps_r:
     POP R5
     POP R4
+    RET
+
+print_fixed2:
+    PUSH R2
+    PUSH R3
+    LDI R2, 0
+    LDI R3, 100
+pf_div:
+    CMP R1, R3
+    JLT pf_out
+    SUB R1, R1, R3
+    ADDI R2, R2, 1
+    JMP pf_div
+pf_out:
+    PUSH R1
+    MOV R1, R2
+    CALL print_uint
+    LDI R1, '.'
+    CALL putc
+    POP R1
+    CMPI R1, 10
+    JLT pf_pad
+    JMP pf_dec
+pf_pad:
+    PUSH R1
+    LDI R1, '0'
+    CALL putc
+    POP R1
+pf_dec:
+    CALL print_uint
+    POP R3
+    POP R2
     RET
 
 print_bin32:
@@ -762,7 +1173,7 @@ pu_dn:
     RET
 
 ; ============================================================================
-; Data
+; Data & Buffers
 ; ============================================================================
 .org 0x3000
 pow10:
@@ -778,43 +1189,73 @@ pow10:
     .word 1
     .word 0
 
+pop_m1:  .word 0x55555555
+pop_m2:  .word 0x33333333
+pop_m4:  .word 0x0F0F0F0F
+pop_mul: .word 0x01010101
+
 msg_banner:
-    .asciz "=== SPES Field (Bit-Tape Evolution + Energy + Peer Exchange) ===\n"
+    .asciz "=== SPES 16x16 Field (2D Local + Entropy + Snapshots + Peer) ===\n"
 msg_gen:
     .asciz "Gen "
 msg_surv:
     .asciz " | Surv: "
 msg_flt:
     .asciz " | Flt: "
+msg_cyc:
+    .asciz " | Cyc: "
+msg_ones:
+    .asciz " | Ones: "
+msg_uniq:
+    .asciz "% | Uniq: "
+msg_ent:
+    .asciz "/256 | H: "
 msg_peer:
     .asciz " | PeerRX: "
 msg_dom:
     .asciz " | Dom: "
 msg_seq:
     .asciz "/256 | Seq: "
+msg_map_hdr:
+    .asciz "--- 16x16 Wavefront (#=Dom, +=HiE, .=Act, _=LowE) ---\n"
 msg_halt:
     .asciz "SPES halted.\n"
+msg_fault:
+    .asciz "SPES VM fault.\n"
 
 .org 0x4000
-prng_state:  .word 0
-gen_count:   .word 0
-surv_count:  .word 0
-fault_count: .word 0
-peer_rx_cnt: .word 0
-last_status: .word 0
-used_cycles: .word 0
-src_i:       .word 0
-src_j:       .word 0
-dom_count:   .word 0
-dom_seq:     .word 0
+prng_state:   .word 0
+gen_count:    .word 0
+surv_count:   .word 0
+fault_count:  .word 0
+flt_lb_cnt:   .word 0
+flt_rb_cnt:   .word 0
+peer_rx_cnt:  .word 0
+last_status:  .word 0
+used_cycles:  .word 0
+epoch_cycles: .word 0
+src_i:        .word 0
+src_j:        .word 0
+dom_count:    .word 0
+dom_slot:     .word 0
+dom_sig:      .word 0
+dom_seq:      .word 0
+uniq_count:   .word 0
+ones_pct:     .word 0
+shannon_x100: .word 0
+wave_stage:   .word 0
 
 tape_buf:
     .space 32
 
 .org 0x5000
 field_mem:
+    .space 4096
+
+.org 0x6000
+energy_map:
     .space 1024
 
-.org 0x5400
-energy_map:
-    .space 256
+.org 0x6400
+slot_sig:
+    .space 1024

@@ -33,9 +33,13 @@
 #define MMIO_PEER_STATUS     0xF038
 #define MMIO_PEER_TX         0xF03C
 #define MMIO_SEED            0xF040
+#define MMIO_SNAP_SAVE       0xF044
 
 #define ARENA_STACK_MIN 0xE000
 #define ARENA_STACK_MAX 0xE7FC
+
+#define SNAP_MAGIC 0x53504553u
+#define SNAP_VER   1u
 
 // Flags
 #define FLAG_Z  (1 << 0)
@@ -100,11 +104,86 @@ typedef struct {
     uint32_t arena_write_min;
     uint32_t arena_write_max;
     uint32_t arena_allow_io;
+    uint32_t saved_kernel_sp;
     int peer_in_fd;
     int peer_out_fd;
     uint32_t seed;
+    const char *snap_dump_path;
     uint8_t mem[MEM_SIZE];
 } VM;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t r[16];
+    uint32_t pc;
+    uint32_t flags;
+    uint64_t ticks;
+    uint32_t seed;
+    uint32_t arena_budget;
+    uint32_t arena_rem;
+    uint32_t arena_exec_min;
+    uint32_t arena_exec_max;
+    uint32_t arena_write_min;
+    uint32_t arena_write_max;
+    uint32_t arena_allow_io;
+    uint32_t saved_kernel_sp;
+    uint8_t  mem[MEM_SIZE];
+} VMSnapshot;
+
+static bool save_snapshot(const VM *vm, const char *path) {
+    if (!path) return false;
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    VMSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.magic = SNAP_MAGIC;
+    snap.version = SNAP_VER;
+    memcpy(snap.r, vm->r, sizeof(vm->r));
+    snap.pc = vm->pc;
+    snap.flags = vm->flags;
+    snap.ticks = vm->ticks;
+    snap.seed = vm->seed;
+    snap.arena_budget = vm->arena_budget;
+    snap.arena_rem = vm->arena_rem;
+    snap.arena_exec_min = vm->arena_exec_min;
+    snap.arena_exec_max = vm->arena_exec_max;
+    snap.arena_write_min = vm->arena_write_min;
+    snap.arena_write_max = vm->arena_write_max;
+    snap.arena_allow_io = vm->arena_allow_io;
+    snap.saved_kernel_sp = vm->saved_kernel_sp;
+    memcpy(snap.mem, vm->mem, MEM_SIZE);
+    size_t written = fwrite(&snap, 1, sizeof(snap), f);
+    fclose(f);
+    return written == sizeof(snap);
+}
+
+static bool load_snapshot(VM *vm, const char *path) {
+    if (!path) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    VMSnapshot snap;
+    size_t got = fread(&snap, 1, sizeof(snap), f);
+    fclose(f);
+    if (got != sizeof(snap) || snap.magic != SNAP_MAGIC || snap.version != SNAP_VER) {
+        return false;
+    }
+    memcpy(vm->r, snap.r, sizeof(vm->r));
+    vm->pc = snap.pc;
+    vm->flags = snap.flags;
+    vm->ticks = snap.ticks;
+    vm->seed = snap.seed;
+    vm->arena_budget = snap.arena_budget;
+    vm->arena_rem = snap.arena_rem;
+    vm->arena_exec_min = snap.arena_exec_min;
+    vm->arena_exec_max = snap.arena_exec_max;
+    vm->arena_write_min = snap.arena_write_min;
+    vm->arena_write_max = snap.arena_write_max;
+    vm->arena_allow_io = snap.arena_allow_io;
+    vm->saved_kernel_sp = snap.saved_kernel_sp;
+    memcpy(vm->mem, snap.mem, MEM_SIZE);
+    return true;
+}
 
 static inline bool is_arena_active(const VM *vm) {
     return vm->arena_budget > 0;
@@ -161,6 +240,9 @@ static void trigger_fault(VM *vm, const char *kind, uint32_t addr) {
                        ((uint32_t)vm->mem[IVT_FAULT + 2] << 16) |
                        ((uint32_t)vm->mem[IVT_FAULT + 3] << 24);
     if (handler != 0) {
+        if (is_arena_active(vm) && vm->saved_kernel_sp != 0) {
+            vm->r[15] = vm->saved_kernel_sp;
+        }
         vm->flags &= ~FLAG_IE;
         vm->arena_rem = vm->arena_budget;
         vm->arena_budget = 0;
@@ -264,8 +346,20 @@ static void mem_write32(VM *vm, uint32_t addr, uint32_t val) {
     if (addr == MMIO_ARENA_WRITE_MAX) { vm->arena_write_max = val; return; }
     if (addr == MMIO_ARENA_ALLOW_IO)  { vm->arena_allow_io = val; return; }
     if (addr == MMIO_ARENA_ENTER) {
-        vm->arena_budget = (val > 0) ? (val + 1) : 0;
-        vm->pc = vm->arena_exec_min;
+        if (val > 0) {
+            vm->saved_kernel_sp = vm->r[15];
+            vm->r[15] = ARENA_STACK_MAX;
+            vm->arena_budget = val + 1;
+            vm->pc = vm->arena_exec_min;
+        } else {
+            vm->arena_budget = 0;
+        }
+        return;
+    }
+    if (addr == MMIO_SNAP_SAVE) {
+        if (val != 0 && vm->snap_dump_path) {
+            save_snapshot(vm, vm->snap_dump_path);
+        }
         return;
     }
     if (addr == MMIO_PEER_TX) {
@@ -320,6 +414,11 @@ static void push32(VM *vm, uint32_t val) {
 }
 
 static uint32_t pop32(VM *vm) {
+    if (is_arena_active(vm) &&
+        (vm->r[15] < ARENA_STACK_MIN || vm->r[15] > ARENA_STACK_MAX)) {
+        trigger_fault(vm, "Sandbox stack read violation", vm->r[15]);
+        return 0;
+    }
     uint32_t val = mem_read32(vm, vm->r[15]);
     vm->r[15] += 4;
     return val;
@@ -463,6 +562,9 @@ static void vm_step(VM *vm) {
             if (handler == 0) {
                 trigger_fault(vm, "Unhandled SYSCALL", 0);
             } else if (is_arena_active(vm)) {
+                if (vm->saved_kernel_sp != 0) {
+                    vm->r[15] = vm->saved_kernel_sp;
+                }
                 vm->arena_rem = vm->arena_budget - 1;
                 vm->arena_budget = 0;
                 vm->flags &= ~FLAG_IE;
@@ -517,6 +619,8 @@ int main(int argc, char **argv) {
     const char *img_path = NULL;
     const char *peer_in_path = NULL;
     const char *peer_out_path = NULL;
+    const char *snap_load_path = NULL;
+    const char *snap_dump_path = NULL;
     uint32_t seed = 0x24681357;
 
     for (int i = 1; i < argc; i++) {
@@ -526,41 +630,53 @@ int main(int argc, char **argv) {
             peer_out_path = argv[++i];
         } else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
             seed = (uint32_t)strtoul(argv[++i], NULL, 0);
+        } else if (strcmp(argv[i], "-L") == 0 && i + 1 < argc) {
+            snap_load_path = argv[++i];
+        } else if (strcmp(argv[i], "-D") == 0 && i + 1 < argc) {
+            snap_dump_path = argv[++i];
         } else if (!img_path) {
             img_path = argv[i];
         }
     }
 
-    if (!img_path) {
-        fprintf(stderr, "Usage: %s [-i in_fifo] [-o out_fifo] [-s seed] <image.bin>\n", argv[0]);
-        return 1;
-    }
-
-    FILE *f = fopen(img_path, "rb");
-    if (!f) {
-        perror("Failed to open image");
+    if (!img_path && !snap_load_path) {
+        fprintf(stderr, "Usage: %s [-i in_fifo] [-o out_fifo] [-s seed] [-L load_snap] [-D dump_snap] <image.bin>\n", argv[0]);
         return 1;
     }
 
     VM *vm = calloc(1, sizeof(VM));
     if (!vm) {
-        fclose(f);
         return 1;
     }
 
-    size_t n = fread(vm->mem, 1, MEM_SIZE, f);
-    fclose(f);
-    if (n == 0) {
-        fprintf(stderr, "Empty image file.\n");
-        free(vm);
-        return 1;
+    if (snap_load_path) {
+        if (!load_snapshot(vm, snap_load_path)) {
+            fprintf(stderr, "Failed to load snapshot: %s\n", snap_load_path);
+            free(vm);
+            return 1;
+        }
+    } else {
+        FILE *f = fopen(img_path, "rb");
+        if (!f) {
+            perror("Failed to open image");
+            free(vm);
+            return 1;
+        }
+        size_t n = fread(vm->mem, 1, MEM_SIZE, f);
+        fclose(f);
+        if (n == 0) {
+            fprintf(stderr, "Empty image file.\n");
+            free(vm);
+            return 1;
+        }
+        vm->seed = seed;
+        vm->pc = 0x1000;
+        vm->r[15] = 0xEFFC;
     }
 
     vm->peer_in_fd = peer_in_path ? open(peer_in_path, O_RDWR | O_NONBLOCK) : -1;
     vm->peer_out_fd = peer_out_path ? open(peer_out_path, O_RDWR | O_NONBLOCK) : -1;
-    vm->seed = seed;
-    vm->pc = 0x1000;
-    vm->r[15] = 0xEFFC;
+    vm->snap_dump_path = snap_dump_path;
     vm->running = true;
 
     signal(SIGPIPE, SIG_IGN);
@@ -587,6 +703,11 @@ int main(int argc, char **argv) {
     }
 
     disable_raw_mode();
+    if (snap_dump_path && !vm->faulted) {
+        if (!save_snapshot(vm, snap_dump_path)) {
+            fprintf(stderr, "Failed to save snapshot: %s\n", snap_dump_path);
+        }
+    }
     if (vm->peer_in_fd >= 0) close(vm->peer_in_fd);
     if (vm->peer_out_fd >= 0) close(vm->peer_out_fd);
     free(vm);
