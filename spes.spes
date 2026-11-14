@@ -75,6 +75,10 @@ seed_ok:
     ST [R1], R0
     LDI R1, corr_pct
     ST [R1], R0
+    LDI R1, eoc_mode
+    ST [R1], R0
+    LDI R1, barrier_mode
+    ST [R1], R0
 
     CALL init_field
     CALL measure_entropy
@@ -113,12 +117,16 @@ if_w_loop:
 
     LDI R6, 0
     LDI R5, 80                  ; 256 * 80 = 20480
+    LDI R0, 0
 if_e_loop:
     LDI R2, 4
     MUL R3, R6, R2
     LDI R4, energy_map
     ADD R4, R4, R3
     ST [R4], R5
+    LDI R4, flip_heat
+    ADD R4, R4, R3
+    ST [R4], R0
     ADDI R6, R6, 1
     CMPI R6, 256
     JNE if_e_loop
@@ -153,6 +161,12 @@ ingest_external_bits:
     JEQ ieb_mut_up
     CMPI R3, '-'
     JEQ ieb_mut_dn
+    CMPI R3, 'e'
+    JEQ ieb_eoc
+    CMPI R3, 'b'
+    JEQ ieb_bar
+    CMPI R3, 'h'
+    JEQ ieb_heat
 
     ; M68: Check Row-0 sensory frontier prediction before updating
     LDI R4, ext_cursor
@@ -243,6 +257,26 @@ ieb_mut_dn:
     LDI R1, 4095
 imd_ok:
     ST [R4], R1
+    RET
+
+ieb_eoc:
+    LDI R4, eoc_mode
+    LD R1, [R4]
+    LDI R2, 1
+    XOR R1, R1, R2
+    ST [R4], R1
+    RET
+
+ieb_bar:
+    LDI R4, barrier_mode
+    LD R1, [R4]
+    LDI R2, 1
+    XOR R1, R1, R2
+    ST [R4], R1
+    RET
+
+ieb_heat:
+    CALL print_heat_map
     RET
 
 ieb_snap:
@@ -479,6 +513,17 @@ sp_e:
     ADDI R7, R7, 1
     AND R7, R7, R1
 sp_pack:
+    ; M159: Spatial isolation barrier (West x=0..7 vs East x=8..15)
+    LDI R4, barrier_mode
+    LD R1, [R4]
+    CMPI R1, 0
+    JEQ sp_no_bar
+    LDI R1, 7
+    AND R7, R7, R1
+    LDI R1, 8
+    AND R2, R6, R1
+    OR R7, R7, R2
+sp_no_bar:
     LDI R2, 4
     SHL R8, R8, R2
     OR R0, R8, R7               ; R0 = j
@@ -823,13 +868,19 @@ tape_done:
 
     LDI R10, tape_buf
     LDI R0, 0
-    LDI R11, 0                  ; changed flag
+    LDI R11, 0                  ; victim (j) changed flag
     LDI R12, 1                  ; exact_rep flag (tape[0..15] == tape[16..31])
+    LDI R13, 0                  ; source (i) changed flag
 td_wb:
     ADD R4, R10, R0
     LD R5, [R4]
     ADD R4, R8, R0
+    LD R7, [R4]
+    CMP R5, R7
+    JEQ td_i_nochg
+    LDI R13, 1
     ST [R4], R5
+td_i_nochg:
 
     ADD R4, R10, R0
     LD R6, [R4 + 16]
@@ -847,6 +898,32 @@ td_nochg:
     ADDI R0, R0, 4
     CMPI R0, 16
     JNE td_wb
+
+    ; M154: Accumulate spatial write-heat into flip_heat[0..255]
+    CMPI R13, 0
+    JEQ td_heat_j
+    LDI R4, src_i
+    LD R1, [R4]
+    LDI R2, 4
+    MUL R1, R1, R2
+    LDI R4, flip_heat
+    ADD R4, R4, R1
+    LD R0, [R4]
+    ADDI R0, R0, 1
+    ST [R4], R0
+td_heat_j:
+    CMPI R11, 0
+    JEQ td_heat_done
+    LDI R4, src_j
+    LD R1, [R4]
+    LDI R2, 4
+    MUL R1, R1, R2
+    LDI R4, flip_heat
+    ADD R4, R4, R1
+    LD R0, [R4]
+    ADDI R0, R0, 1
+    ST [R4], R0
+td_heat_done:
 
     LDI R4, victim_chg
     ST [R4], R11
@@ -1421,6 +1498,175 @@ pgm_emit:
     RET
 
 ; ============================================================================
+; print_heat_map (M154): Display 16x16 Bit-Flip Heatmap (#>=2xAvg, +>=Avg, .>0, _=0)
+; ============================================================================
+print_heat_map:
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    PUSH R6
+    PUSH R7
+    PUSH R8
+
+    LDI R1, msg_heat_hdr
+    CALL puts
+
+    ; Compute avg heat = sum(flip_heat[0..255]) >> 8
+    LDI R5, 0
+    LDI R6, 0
+phm_sum:
+    LDI R2, 4
+    MUL R3, R6, R2
+    LDI R4, flip_heat
+    ADD R4, R4, R3
+    LD R0, [R4]
+    ADD R5, R5, R0
+    ADDI R6, R6, 1
+    CMPI R6, 256
+    JNE phm_sum
+
+    LDI R2, 8
+    SHR R7, R5, R2              ; R7 = avg
+    LDI R2, 1
+    SHL R8, R7, R2              ; R8 = 2 * avg
+
+    LDI R5, 0                   ; y = 0..15
+phm_y:
+    LDI R6, 0                   ; x = 0..15
+phm_x:
+    LDI R2, 4
+    SHL R3, R5, R2
+    OR R3, R3, R6
+    MUL R3, R3, R2
+    LDI R4, flip_heat
+    ADD R4, R4, R3
+    LD R0, [R4]
+
+    CMPI R0, 0
+    JEQ phm_zero
+    CMPI R7, 0
+    JEQ phm_cool
+    CMP R0, R8
+    JGT phm_hot
+    CMP R0, R7
+    JGT phm_warm
+phm_cool:
+    LDI R1, '.'
+    JMP phm_emit
+phm_hot:
+    LDI R1, '#'
+    JMP phm_emit
+phm_warm:
+    LDI R1, '+'
+    JMP phm_emit
+phm_zero:
+    LDI R1, '_'
+phm_emit:
+    CALL putc
+    ADDI R6, R6, 1
+    CMPI R6, 16
+    JNE phm_x
+
+    LDI R1, '\n'
+    CALL putc
+    ADDI R5, R5, 1
+    CMPI R5, 16
+    JNE phm_y
+
+    POP R8
+    POP R7
+    POP R6
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    RET
+
+; ============================================================================
+; eoc_regulate (M132/M150/M151/M152): Autonomous Edge-of-Chaos Homeostasis
+;   - H < 3.20 (crystal monoculture): melt 4 random words & tighten mut_mask
+;   - H > 5.00 (chaotic drift): cool down by expanding mut_mask
+; ============================================================================
+eoc_regulate:
+    PUSH R0
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    PUSH R6
+
+    LDI R4, eoc_mode
+    LD R0, [R4]
+    CMPI R0, 0
+    JEQ er_done
+
+    LDI R4, shannon_x100
+    LD R1, [R4]
+    CMPI R1, 320
+    JLT er_melt
+    CMPI R1, 500
+    JGT er_cool
+    JMP er_done
+
+er_melt:
+    ; Raise thermal mutation rate (min mut_mask = 3 => 1/4)
+    LDI R4, mut_mask
+    LD R1, [R4]
+    LDI R2, 1
+    SHR R1, R1, R2
+    CMPI R1, 3
+    JGT er_m_ok
+    LDI R1, 3
+er_m_ok:
+    ST [R4], R1
+
+    ; M151: Localized crystal melt across 16 random cells (energy untouched)
+    LDI R5, 0
+er_melt_l:
+    CALL next_rand
+    LDI R1, 255
+    AND R6, R0, R1
+    LDI R2, 16
+    MUL R6, R6, R2
+    CALL next_rand
+    LDI R4, field_mem
+    ADD R4, R4, R6
+    LD R2, [R4]
+    XOR R2, R2, R0
+    ST [R4], R2
+    ADDI R5, R5, 1
+    CMPI R5, 16
+    JNE er_melt_l
+    JMP er_done
+
+er_cool:
+    ; M152: Simulated annealing cooldown (max mut_mask = 4095 => 1/4096)
+    LDI R4, mut_mask
+    LD R1, [R4]
+    LDI R2, 1
+    SHL R1, R1, R2
+    ADDI R1, R1, 1
+    CMPI R1, 4095
+    JLT er_c_ok
+    LDI R1, 4095
+er_c_ok:
+    ST [R4], R1
+
+er_done:
+    POP R6
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    POP R0
+    RET
+
+; ============================================================================
 ; report_status (every 8192 generations)
 ; ============================================================================
 report_status:
@@ -1433,6 +1679,7 @@ report_status:
 
     PUSH R5
     CALL measure_entropy
+    CALL eoc_regulate
     POP R5
 
     LDI R1, msg_gen
@@ -1554,6 +1801,26 @@ rs_no_pred:
     LDI R4, peer_drop_cnt
     LD R1, [R4]
     CALL print_uint
+
+    LDI R4, eoc_mode
+    LD R1, [R4]
+    CMPI R1, 0
+    JEQ rs_no_eoc
+    LDI R1, msg_eoc
+    CALL puts
+    LDI R1, 1
+    CALL print_uint
+rs_no_eoc:
+
+    LDI R4, barrier_mode
+    LD R1, [R4]
+    CMPI R1, 0
+    JEQ rs_no_bar
+    LDI R1, msg_wall
+    CALL puts
+    LDI R1, 1
+    CALL print_uint
+rs_no_bar:
 
     LDI R1, msg_dom
     CALL puts
@@ -1816,12 +2083,18 @@ msg_peer:
     .asciz " | PeerRX: "
 msg_drop:
     .asciz " | Drop: "
+msg_eoc:
+    .asciz " | EoC: "
+msg_wall:
+    .asciz " | Wall: "
 msg_dom:
     .asciz " | Dom: "
 msg_seq:
     .asciz "/256 | Seq: "
 msg_map_hdr:
     .asciz "--- 16x16 Wavefront (#=Dom, +=HiE, .=Act, _=LowE) ---\n"
+msg_heat_hdr:
+    .asciz "--- 16x16 Bit-Flip Heatmap (#>=2xAvg, +>=Avg, .>0, _=0) ---\n"
 msg_extinct:
     .asciz "[EXTINCTION] Dominant species wiped!\n"
 msg_noise:
@@ -1848,6 +2121,8 @@ pred_hits:     .word 0
 pred_tries:    .word 0
 ext_cursor:    .word 0
 corr_pct:      .word 0
+eoc_mode:      .word 0
+barrier_mode:  .word 0
 last_status:  .word 0
 used_cycles:  .word 0
 used_ecost:   .word 0
@@ -1879,4 +2154,8 @@ energy_map:
 
 .org 0x6400
 slot_sig:
+    .space 1024
+
+.org 0x6800
+flip_heat:
     .space 1024
