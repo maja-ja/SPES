@@ -64,6 +64,17 @@ seed_ok:
     LDI R1, -1
     LDI R2, last_peer_slot
     ST [R2], R1
+    LDI R1, mut_mask
+    LDI R2, 127                 ; default 1/128 bit flip rate (M115)
+    ST [R1], R2
+    LDI R1, pred_hits
+    ST [R1], R0
+    LDI R1, pred_tries
+    ST [R1], R0
+    LDI R1, ext_cursor
+    ST [R1], R0
+    LDI R1, corr_pct
+    ST [R1], R0
 
     CALL init_field
     CALL measure_entropy
@@ -138,6 +149,57 @@ ingest_external_bits:
     JEQ ieb_extinct
     CMPI R3, 'n'
     JEQ ieb_noise
+    CMPI R3, '+'
+    JEQ ieb_mut_up
+    CMPI R3, '-'
+    JEQ ieb_mut_dn
+
+    ; M68: Check Row-0 sensory frontier prediction before updating
+    LDI R4, ext_cursor
+    LD R6, [R4]
+    ADDI R0, R6, 1
+    LDI R1, 15
+    AND R0, R0, R1
+    ST [R4], R0
+
+    LDI R2, 16
+    MUL R1, R6, R2
+    LDI R4, field_mem
+    ADD R4, R4, R1              ; &field[row0_cursor]
+    LD R5, [R4]
+
+    LDI R4, pred_tries
+    LD R0, [R4]
+    ADDI R0, R0, 1
+    ST [R4], R0
+
+    LDI R1, 15
+    AND R7, R5, R1
+    AND R8, R3, R1
+    CMP R7, R8
+    JNE ieb_miss
+    LDI R4, pred_hits
+    LD R0, [R4]
+    ADDI R0, R0, 1
+    ST [R4], R0
+    MOV R1, R6
+    LDI R2, 30
+    PUSH R3
+    PUSH R6
+    CALL grant_from_free
+    POP R6
+    POP R3
+ieb_miss:
+    ; Shift incoming byte into Row-0 frontier slot & min-energy slot
+    LDI R2, 16
+    MUL R1, R6, R2
+    LDI R4, field_mem
+    ADD R4, R4, R1
+    LD R5, [R4]
+    LDI R7, 8
+    SHL R5, R5, R7
+    OR R5, R5, R3
+    ST [R4], R5
 
     PUSH R3
     CALL find_min_energy_slot   ; R0 = slot 0..255
@@ -156,6 +218,31 @@ ingest_external_bits:
     LDI R2, 40
     CALL grant_from_free
 ieb_done:
+    RET
+
+ieb_mut_up:
+    LDI R4, mut_mask
+    LD R1, [R4]
+    LDI R2, 1
+    SHR R1, R1, R2
+    CMPI R1, 1
+    JGT imu_ok
+    LDI R1, 1
+imu_ok:
+    ST [R4], R1
+    RET
+
+ieb_mut_dn:
+    LDI R4, mut_mask
+    LD R1, [R4]
+    LDI R2, 1
+    SHL R1, R1, R2
+    ADDI R1, R1, 1
+    CMPI R1, 4095
+    JLT imd_ok
+    LDI R1, 4095
+imd_ok:
+    ST [R4], R1
     RET
 
 ieb_snap:
@@ -494,9 +581,10 @@ cl_store:
     CMPI R0, 16
     JNE car_load
 
-    ; Background 1-bit thermal mutation (1/128 chance)
+    ; Background 1-bit thermal mutation (1 / (mut_mask + 1) chance, M115)
     CALL next_rand
-    LDI R1, 127
+    LDI R4, mut_mask
+    LD R1, [R4]
     AND R2, R0, R1
     CMPI R2, 0
     JNE car_run
@@ -1212,6 +1300,55 @@ me_skip:
 me_h_ok:
     LDI R4, shannon_x100
     ST [R4], R0
+
+    ; M161: Spatial neighbor correlation (East & South matching edges / 512)
+    LDI R6, 0                   ; matches = 0
+    LDI R8, 0                   ; i = 0..255
+me_corr:
+    LDI R2, 4
+    MUL R3, R8, R2
+    LDI R4, slot_sig
+    ADD R4, R4, R3
+    LD R9, [R4]                 ; sig(x, y)
+
+    ; East neighbor: ((x + 1) & 15) | (y & 240)
+    LDI R1, 15
+    AND R5, R8, R1
+    ADDI R5, R5, 1
+    AND R5, R5, R1
+    LDI R1, 240
+    AND R7, R8, R1
+    OR R5, R5, R7
+    MUL R3, R5, R2
+    LDI R4, slot_sig
+    ADD R4, R4, R3
+    LD R0, [R4]
+    CMP R0, R9
+    JNE me_c_s
+    ADDI R6, R6, 1
+me_c_s:
+    ; South neighbor: (i + 16) & 255
+    ADDI R5, R8, 16
+    LDI R1, 255
+    AND R5, R5, R1
+    MUL R3, R5, R2
+    LDI R4, slot_sig
+    ADD R4, R4, R3
+    LD R0, [R4]
+    CMP R0, R9
+    JNE me_c_nx
+    ADDI R6, R6, 1
+me_c_nx:
+    ADDI R8, R8, 1
+    CMPI R8, 256
+    JNE me_corr
+
+    LDI R2, 100
+    MUL R6, R6, R2
+    LDI R2, 9
+    SHR R6, R6, R2              ; (matches * 100) / 512
+    LDI R4, corr_pct
+    ST [R4], R6
     RET
 
 ; ============================================================================
@@ -1369,6 +1506,19 @@ rs_e_sum:
     LD R1, [R4]
     CALL print_fixed2
 
+    LDI R1, msg_corr
+    CALL puts
+    LDI R4, corr_pct
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, msg_mut
+    CALL puts
+    LDI R4, mut_mask
+    LD R1, [R4]
+    ADDI R1, R1, 1
+    CALL print_uint
+
     LDI R1, msg_rule
     CALL puts
     LDI R4, field_mem
@@ -1376,6 +1526,22 @@ rs_e_sum:
     LDI R2, 3
     AND R1, R1, R2
     CALL print_uint
+
+    LDI R4, pred_tries
+    LD R1, [R4]
+    CMPI R1, 0
+    JEQ rs_no_pred
+    PUSH R1
+    LDI R1, msg_pred
+    CALL puts
+    LDI R4, pred_hits
+    LD R1, [R4]
+    CALL print_uint
+    LDI R1, '/'
+    CALL putc
+    POP R1
+    CALL print_uint
+rs_no_pred:
 
     LDI R1, msg_peer
     CALL puts
@@ -1638,8 +1804,14 @@ msg_uniq:
     .asciz "% | Uniq: "
 msg_ent:
     .asciz "/256 | H: "
+msg_corr:
+    .asciz " | Corr: "
+msg_mut:
+    .asciz "% | Mut: 1/"
 msg_rule:
     .asciz " | Rule: "
+msg_pred:
+    .asciz " | Pred: "
 msg_peer:
     .asciz " | PeerRX: "
 msg_drop:
@@ -1671,6 +1843,11 @@ last_peer_slot: .word 0
 peer_flt_streak: .word 0
 peer_quarantine: .word 0
 peer_drop_cnt: .word 0
+mut_mask:      .word 0
+pred_hits:     .word 0
+pred_tries:    .word 0
+ext_cursor:    .word 0
+corr_pct:      .word 0
 last_status:  .word 0
 used_cycles:  .word 0
 used_ecost:   .word 0

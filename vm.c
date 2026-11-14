@@ -9,6 +9,10 @@
 #include <sys/select.h>
 #include <signal.h>
 #include <sys/time.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
 
 #define MEM_SIZE 65536
 #define IVT_SYSCALL 0x0000
@@ -107,6 +111,9 @@ typedef struct {
     uint32_t saved_kernel_sp;
     int peer_in_fd;
     int peer_out_fd;
+    int peer_udp_fd;
+    struct sockaddr_in peer_udp_dst;
+    bool has_udp_dst;
     uint32_t seed;
     const char *snap_dump_path;
     uint8_t mem[MEM_SIZE];
@@ -305,12 +312,18 @@ static uint32_t mem_read32(VM *vm, uint32_t addr) {
         return vm->arena_rem;
     }
     if (addr == MMIO_PEER_STATUS) {
-        return fd_has_bytes(vm->peer_in_fd, 4) ? 1 : 0;
+        if (fd_has_bytes(vm->peer_in_fd, 4)) return 1;
+        if (vm->peer_udp_fd >= 0 && fd_has_bytes(vm->peer_udp_fd, 4)) return 1;
+        return 0;
     }
     if (addr == MMIO_PEER_RX) {
         uint32_t word = 0;
         if (vm->peer_in_fd >= 0 && fd_has_bytes(vm->peer_in_fd, 4)) {
             ssize_t r = read(vm->peer_in_fd, &word, 4);
+            if (r == 4) return word;
+        }
+        if (vm->peer_udp_fd >= 0 && fd_has_bytes(vm->peer_udp_fd, 4)) {
+            ssize_t r = recvfrom(vm->peer_udp_fd, &word, 4, 0, NULL, NULL);
             if (r == 4) return word;
         }
         return 0;
@@ -365,6 +378,12 @@ static void mem_write32(VM *vm, uint32_t addr, uint32_t val) {
     if (addr == MMIO_PEER_TX) {
         if (vm->peer_out_fd >= 0) {
             ssize_t ignored = write(vm->peer_out_fd, &val, 4);
+            (void)ignored;
+        }
+        if (vm->peer_udp_fd >= 0 && vm->has_udp_dst) {
+            ssize_t ignored = sendto(vm->peer_udp_fd, &val, 4, 0,
+                                     (const struct sockaddr *)&vm->peer_udp_dst,
+                                     sizeof(vm->peer_udp_dst));
             (void)ignored;
         }
         return;
@@ -615,10 +634,57 @@ static void vm_step(VM *vm) {
     }
 }
 
+static int setup_udp_peer(const char *spec, struct sockaddr_in *dst_out, bool *has_dst) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", spec);
+    char *c1 = strchr(buf, ':');
+    if (!c1) return -1;
+    *c1 = '\0';
+    char *c2 = strchr(c1 + 1, ':');
+    if (!c2) return -1;
+    *c2 = '\0';
+
+    int local_port = atoi(buf);
+    const char *remote_host = c1 + 1;
+    int remote_port = atoi(c2 + 1);
+
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in local_addr;
+    memset(&local_addr, 0, sizeof(local_addr));
+    local_addr.sin_family = AF_INET;
+    local_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    local_addr.sin_port = htons((uint16_t)local_port);
+    if (bind(fd, (struct sockaddr *)&local_addr, sizeof(local_addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    memset(dst_out, 0, sizeof(*dst_out));
+    dst_out->sin_family = AF_INET;
+    dst_out->sin_port = htons((uint16_t)remote_port);
+    struct hostent *he = gethostbyname(remote_host);
+    if (he && he->h_addrtype == AF_INET) {
+        memcpy(&dst_out->sin_addr, he->h_addr, (size_t)he->h_length);
+        *has_dst = true;
+    } else if (inet_aton(remote_host, &dst_out->sin_addr) != 0) {
+        *has_dst = true;
+    }
+    return fd;
+}
+
 int main(int argc, char **argv) {
     const char *img_path = NULL;
     const char *peer_in_path = NULL;
     const char *peer_out_path = NULL;
+    const char *udp_spec = NULL;
     const char *snap_load_path = NULL;
     const char *snap_dump_path = NULL;
     uint32_t seed = 0x24681357;
@@ -628,6 +694,8 @@ int main(int argc, char **argv) {
             peer_in_path = argv[++i];
         } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             peer_out_path = argv[++i];
+        } else if (strcmp(argv[i], "-u") == 0 && i + 1 < argc) {
+            udp_spec = argv[++i];
         } else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
             seed = (uint32_t)strtoul(argv[++i], NULL, 0);
         } else if (strcmp(argv[i], "-L") == 0 && i + 1 < argc) {
@@ -640,8 +708,15 @@ int main(int argc, char **argv) {
     }
 
     if (!img_path && !snap_load_path) {
-        fprintf(stderr, "Usage: %s [-i in_fifo] [-o out_fifo] [-s seed] [-L load_snap] [-D dump_snap] <image.bin>\n", argv[0]);
+        fprintf(stderr, "Usage: %s [-i in_fifo] [-o out_fifo] [-u lport:rhost:rport] [-s seed|0] [-L load_snap] [-D dump_snap] <image.bin>\n", argv[0]);
         return 1;
+    }
+
+    if (seed == 0) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        seed = ((uint32_t)tv.tv_usec << 12) ^ (uint32_t)tv.tv_sec ^ ((uint32_t)getpid() * 0x9E3779B1u);
+        if (seed == 0) seed = 0x13572468u;
     }
 
     VM *vm = calloc(1, sizeof(VM));
@@ -676,6 +751,10 @@ int main(int argc, char **argv) {
 
     vm->peer_in_fd = peer_in_path ? open(peer_in_path, O_RDWR | O_NONBLOCK) : -1;
     vm->peer_out_fd = peer_out_path ? open(peer_out_path, O_RDWR | O_NONBLOCK) : -1;
+    vm->peer_udp_fd = udp_spec ? setup_udp_peer(udp_spec, &vm->peer_udp_dst, &vm->has_udp_dst) : -1;
+    if (udp_spec && vm->peer_udp_fd < 0) {
+        perror("Failed to setup UDP peer socket");
+    }
     vm->snap_dump_path = snap_dump_path;
     vm->running = true;
 
@@ -710,6 +789,7 @@ int main(int argc, char **argv) {
     }
     if (vm->peer_in_fd >= 0) close(vm->peer_in_fd);
     if (vm->peer_out_fd >= 0) close(vm->peer_out_fd);
+    if (vm->peer_udp_fd >= 0) close(vm->peer_udp_fd);
     free(vm);
     return 0;
 }
