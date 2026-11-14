@@ -29,6 +29,10 @@
 #define MMIO_ARENA_REM       0xF028
 #define MMIO_ARENA_ALLOW_IO  0xF02C
 #define MMIO_ARENA_ENTER     0xF030
+#define MMIO_PEER_RX         0xF034
+#define MMIO_PEER_STATUS     0xF038
+#define MMIO_PEER_TX         0xF03C
+#define MMIO_SEED            0xF040
 
 #define ARENA_STACK_MIN 0xE000
 #define ARENA_STACK_MAX 0xE7FC
@@ -96,6 +100,9 @@ typedef struct {
     uint32_t arena_write_min;
     uint32_t arena_write_max;
     uint32_t arena_allow_io;
+    int peer_in_fd;
+    int peer_out_fd;
+    uint32_t seed;
     uint8_t mem[MEM_SIZE];
 } VM;
 
@@ -125,12 +132,19 @@ static void enable_raw_mode(void) {
     termios_enabled = true;
 }
 
-static int stdin_has_data(void) {
+static int fd_has_bytes(int fd, int min_bytes) {
+    if (fd < 0) return 0;
     fd_set rfds;
     struct timeval tv = {0, 0};
     FD_ZERO(&rfds);
-    FD_SET(STDIN_FILENO, &rfds);
-    return select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv) > 0;
+    FD_SET(fd, &rfds);
+    if (select(fd + 1, &rfds, NULL, NULL, &tv) <= 0) return 0;
+    (void)min_bytes;
+    return 1;
+}
+
+static int stdin_has_data(void) {
+    return fd_has_bytes(STDIN_FILENO, 1);
 }
 
 static inline int32_t sign_ext18(uint32_t val) {
@@ -208,6 +222,20 @@ static uint32_t mem_read32(VM *vm, uint32_t addr) {
     if (addr == MMIO_ARENA_REM) {
         return vm->arena_rem;
     }
+    if (addr == MMIO_PEER_STATUS) {
+        return fd_has_bytes(vm->peer_in_fd, 4) ? 1 : 0;
+    }
+    if (addr == MMIO_PEER_RX) {
+        uint32_t word = 0;
+        if (vm->peer_in_fd >= 0 && fd_has_bytes(vm->peer_in_fd, 4)) {
+            ssize_t r = read(vm->peer_in_fd, &word, 4);
+            if (r == 4) return word;
+        }
+        return 0;
+    }
+    if (addr == MMIO_SEED) {
+        return vm->seed;
+    }
     if (addr + 3 >= MEM_SIZE) {
         trigger_fault(vm, "Read32 out of bounds", addr);
         return 0;
@@ -238,6 +266,13 @@ static void mem_write32(VM *vm, uint32_t addr, uint32_t val) {
     if (addr == MMIO_ARENA_ENTER) {
         vm->arena_budget = (val > 0) ? (val + 1) : 0;
         vm->pc = vm->arena_exec_min;
+        return;
+    }
+    if (addr == MMIO_PEER_TX) {
+        if (vm->peer_out_fd >= 0) {
+            ssize_t ignored = write(vm->peer_out_fd, &val, 4);
+            (void)ignored;
+        }
         return;
     }
     if (addr + 3 >= MEM_SIZE) {
@@ -479,12 +514,29 @@ static void vm_step(VM *vm) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "Usage: %s <image.bin>\n", argv[0]);
+    const char *img_path = NULL;
+    const char *peer_in_path = NULL;
+    const char *peer_out_path = NULL;
+    uint32_t seed = 0x24681357;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) {
+            peer_in_path = argv[++i];
+        } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+            peer_out_path = argv[++i];
+        } else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
+            seed = (uint32_t)strtoul(argv[++i], NULL, 0);
+        } else if (!img_path) {
+            img_path = argv[i];
+        }
+    }
+
+    if (!img_path) {
+        fprintf(stderr, "Usage: %s [-i in_fifo] [-o out_fifo] [-s seed] <image.bin>\n", argv[0]);
         return 1;
     }
 
-    FILE *f = fopen(argv[1], "rb");
+    FILE *f = fopen(img_path, "rb");
     if (!f) {
         perror("Failed to open image");
         return 1;
@@ -504,10 +556,14 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    vm->peer_in_fd = peer_in_path ? open(peer_in_path, O_RDWR | O_NONBLOCK) : -1;
+    vm->peer_out_fd = peer_out_path ? open(peer_out_path, O_RDWR | O_NONBLOCK) : -1;
+    vm->seed = seed;
     vm->pc = 0x1000;
     vm->r[15] = 0xEFFC;
     vm->running = true;
 
+    signal(SIGPIPE, SIG_IGN);
     enable_raw_mode();
 
     // Parasitize macOS host timer (SIGALRM every 10ms) to drive VM interrupts
@@ -531,6 +587,8 @@ int main(int argc, char **argv) {
     }
 
     disable_raw_mode();
+    if (vm->peer_in_fd >= 0) close(vm->peer_in_fd);
+    if (vm->peer_out_fd >= 0) close(vm->peer_out_fd);
     free(vm);
     return 0;
 }
