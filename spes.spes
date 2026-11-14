@@ -55,6 +55,15 @@ seed_ok:
     ST [R1], R0
     LDI R1, victim_chg
     ST [R1], R0
+    LDI R1, peer_flt_streak
+    ST [R1], R0
+    LDI R1, peer_quarantine
+    ST [R1], R0
+    LDI R1, peer_drop_cnt
+    ST [R1], R0
+    LDI R1, -1
+    LDI R2, last_peer_slot
+    ST [R2], R1
 
     CALL init_field
     CALL measure_entropy
@@ -229,9 +238,16 @@ ino_loop:
     RET
 
 ; ============================================================================
-; ingest_peer_bits (M5): Non-blocking 32-bit sequence import from peer FIFO
+; ingest_peer_bits (M5/M75): Non-blocking 32-bit sequence import + quarantine
 ; ============================================================================
 ingest_peer_bits:
+    LDI R4, peer_quarantine
+    LD R2, [R4]
+    CMPI R2, 0
+    JEQ ipb_chk
+    ADDI R2, R2, -1
+    ST [R4], R2
+ipb_chk:
     LDI R4, 0xF038              ; MMIO_PEER_STATUS
     LD R3, [R4]
     CMPI R3, 0
@@ -240,6 +256,18 @@ ingest_peer_bits:
     LDI R4, 0xF034              ; MMIO_PEER_RX
     LD R7, [R4]
 
+    ; M75: Drop incoming sequence if peer channel is quarantined
+    LDI R4, peer_quarantine
+    LD R2, [R4]
+    CMPI R2, 0
+    JEQ ipb_accept
+    LDI R4, peer_drop_cnt
+    LD R5, [R4]
+    ADDI R5, R5, 1
+    ST [R4], R5
+    RET
+
+ipb_accept:
     LDI R4, peer_rx_cnt
     LD R5, [R4]
     ADDI R5, R5, 1
@@ -248,6 +276,9 @@ ingest_peer_bits:
     PUSH R7
     CALL find_min_energy_slot
     POP R7
+    LDI R4, last_peer_slot
+    ST [R4], R0
+
     LDI R2, 16
     MUL R1, R0, R2
     LDI R4, field_mem
@@ -261,7 +292,7 @@ ipb_done:
     RET
 
 ; ============================================================================
-; export_peer_bits (M5): Every 512 gens, emit dominant 32-bit 0/1 sequence
+; export_peer_bits (M5/M74): Every 512 gens, spend 8 energy to emit dom_seq
 ; ============================================================================
 export_peer_bits:
     LDI R4, gen_count
@@ -270,6 +301,20 @@ export_peer_bits:
     AND R0, R5, R1
     CMPI R0, 0
     JNE epb_done
+
+    ; M74: Migration requires >= 8 energy on dominant cell (prevents noise flood)
+    LDI R4, dom_slot
+    LD R1, [R4]
+    LDI R2, 4
+    MUL R3, R1, R2
+    LDI R4, energy_map
+    ADD R4, R4, R3
+    LD R5, [R4]
+    CMPI R5, 8
+    JLT epb_done
+
+    LDI R2, 8
+    CALL drain_to_free
 
     LDI R4, dom_seq
     LD R0, [R4]
@@ -402,17 +447,47 @@ collide_and_run:
     MUL R1, R1, R2
     ADD R9, R3, R1              ; &field[j]
 
+    ; M51/M52: Dynamic collision coupling mode controlled by field_mem[0] & 3
+    LDI R4, field_mem
+    LD R11, [R4]
+    LDI R1, 3
+    AND R11, R11, R1            ; rule = 0..3
+    LDI R4, pop_mul
+    LD R7, [R4]                 ; 0x01010101 for parity crossover
+
     LDI R10, tape_buf
     LDI R0, 0
 car_load:
     ADD R4, R8, R0
     LD R5, [R4]
-    ADD R4, R10, R0
-    ST [R4], R5
-
     ADD R4, R9, R0
     LD R6, [R4]
+
+    CMPI R11, 1
+    JEQ cl_r1
+    CMPI R11, 2
+    JEQ cl_r2
+    CMPI R11, 3
+    JEQ cl_r3
+    JMP cl_store
+cl_r1:
+    MOV R1, R5
+    MOV R5, R6
+    MOV R6, R1
+    JMP cl_store
+cl_r2:
+    LDI R1, 8
+    SHL R2, R6, R1
+    LDI R1, 24
+    SHR R3, R6, R1
+    OR R6, R2, R3
+    JMP cl_store
+cl_r3:
+    AND R1, R5, R7
+    XOR R6, R6, R1
+cl_store:
     ADD R4, R10, R0
+    ST [R4], R5
     ST [R4 + 16], R6
 
     ADDI R0, R0, 4
@@ -694,6 +769,17 @@ td_nochg:
     ADDI R1, R1, 1
     ST [R4], R1
 td_done:
+    ; Reset peer fault streak if peer-injected slot ran cleanly
+    LDI R4, src_i
+    LD R1, [R4]
+    LDI R4, last_peer_slot
+    LD R2, [R4]
+    CMP R1, R2
+    JNE tdd_ret
+    LDI R4, peer_flt_streak
+    LDI R0, 0
+    ST [R4], R0
+tdd_ret:
     RET
 
 td_fault:
@@ -701,6 +787,27 @@ td_fault:
     LD R1, [R4]
     ADDI R1, R1, 1
     ST [R4], R1
+
+    ; M75: Track consecutive faults from peer-injected slot -> quarantine
+    LDI R4, src_i
+    LD R1, [R4]
+    LDI R4, last_peer_slot
+    LD R2, [R4]
+    CMP R1, R2
+    JNE tdf_ret
+    LDI R4, peer_flt_streak
+    LD R3, [R4]
+    ADDI R3, R3, 1
+    CMPI R3, 5
+    JLT tdf_st
+    LDI R3, 0
+    LDI R4, peer_quarantine
+    LDI R0, 4096
+    ST [R4], R0
+    LDI R4, peer_flt_streak
+tdf_st:
+    ST [R4], R3
+tdf_ret:
     RET
 
 ; ============================================================================
@@ -1262,9 +1369,23 @@ rs_e_sum:
     LD R1, [R4]
     CALL print_fixed2
 
+    LDI R1, msg_rule
+    CALL puts
+    LDI R4, field_mem
+    LD R1, [R4]
+    LDI R2, 3
+    AND R1, R1, R2
+    CALL print_uint
+
     LDI R1, msg_peer
     CALL puts
     LDI R4, peer_rx_cnt
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, msg_drop
+    CALL puts
+    LDI R4, peer_drop_cnt
     LD R1, [R4]
     CALL print_uint
 
@@ -1517,8 +1638,12 @@ msg_uniq:
     .asciz "% | Uniq: "
 msg_ent:
     .asciz "/256 | H: "
+msg_rule:
+    .asciz " | Rule: "
 msg_peer:
     .asciz " | PeerRX: "
+msg_drop:
+    .asciz " | Drop: "
 msg_dom:
     .asciz " | Dom: "
 msg_seq:
@@ -1542,6 +1667,10 @@ fault_count:  .word 0
 flt_lb_cnt:   .word 0
 flt_rb_cnt:   .word 0
 peer_rx_cnt:  .word 0
+last_peer_slot: .word 0
+peer_flt_streak: .word 0
+peer_quarantine: .word 0
+peer_drop_cnt: .word 0
 last_status:  .word 0
 used_cycles:  .word 0
 used_ecost:   .word 0
