@@ -1,0 +1,419 @@
+; ============================================================================
+; logic_fabric.spes - Programmable Mutable Logic Fabric
+; Physical layer (vm.c + Atoms 1..9) is 100% UNCHANGED.
+; Upper logic (Rules A..D) is dynamically pieced together and rewired in RAM.
+;
+; Commands:
+;   w <A-D> <seq>  - Wire rule A-D with atoms 1-9 and/or rules A-D
+;   r <A-D>        - Run rule A-D
+;   s <A-D>        - Show current wiring of rule A-D
+;   h              - Show help
+;   q              - Halt
+; ============================================================================
+
+.org 0x0000
+    .word 0x0000
+
+.org 0x1000
+_start:
+    LDI SP, 0xEFFC
+    LDI R1, msg_banner
+    CALL puts
+
+repl:
+    LDI R1, msg_prompt
+    CALL puts
+
+    LDI R1, line_buf
+    LDI R2, 60
+    CALL gets
+
+    CMPI R0, 0
+    JEQ repl
+
+    LDI R1, line_buf
+    LDB R2, [R1]                ; Command char
+
+    CMPI R2, 'q'
+    JEQ do_quit
+    CMPI R2, 'h'
+    JEQ do_help
+    CMPI R2, 'r'
+    JEQ do_run
+    CMPI R2, 's'
+    JEQ do_show
+    CMPI R2, 'w'
+    JEQ do_wire
+
+    LDI R1, msg_err
+    CALL puts
+    JMP repl
+
+do_help:
+    LDI R1, msg_help
+    CALL puts
+    JMP repl
+
+do_quit:
+    LDI R4, 0xF010
+    LDI R5, 1
+    ST [R4], R5
+    HLT
+
+; --- Helper: parse rule char ('A'..'D') at [R1 + 2] -> R0 (0..3) or -1 ---
+parse_rule_idx:
+    LDB R0, [R1 + 2]
+    CMPI R0, 'A'
+    JLT pri_bad
+    CMPI R0, 'D'
+    JGT pri_bad
+    ADDI R0, R0, -65            ; 'A' = 65 -> 0..3
+    RET
+pri_bad:
+    LDI R0, -1
+    RET
+
+; --- Get base address of rule R0 (0..3) in rules_ram -> R0 ---
+get_rule_addr:
+    LDI R3, 16                  ; 16 bytes per rule
+    MUL R0, R0, R3
+    LDI R3, rules_ram
+    ADD R0, R0, R3
+    RET
+
+; --- w <A-D> <seq> ---
+do_wire:
+    LDI R1, line_buf
+    CALL parse_rule_idx
+    CMPI R0, 0
+    JLT bad_cmd
+    CALL get_rule_addr          ; R0 = dest addr
+    MOV R4, R0
+
+    LDI R1, line_buf
+    ADDI R1, R1, 4              ; Start of sequence
+    LDI R5, 0                   ; Count (max 15)
+dw_loop:
+    LDB R2, [R1]
+    CMPI R2, 0
+    JEQ dw_done
+    CMPI R5, 15
+    JEQ dw_done
+    ; Accept '1'..'9' or 'A'..'D'
+    CMPI R2, '1'
+    JLT dw_skip
+    CMPI R2, '9'
+    JGT dw_chk_rule
+    JMP dw_store
+dw_chk_rule:
+    CMPI R2, 'A'
+    JLT dw_skip
+    CMPI R2, 'D'
+    JGT dw_skip
+dw_store:
+    STB [R4], R2
+    ADDI R4, R4, 1
+    ADDI R5, R5, 1
+dw_skip:
+    ADDI R1, R1, 1
+    JMP dw_loop
+dw_done:
+    LDI R2, 0
+    STB [R4], R2
+    LDI R1, msg_ok
+    CALL puts
+    JMP repl
+
+; --- s <A-D> ---
+do_show:
+    LDI R1, line_buf
+    CALL parse_rule_idx
+    CMPI R0, 0
+    JLT bad_cmd
+    CALL get_rule_addr
+    MOV R1, R0
+    CALL puts
+    LDI R1, '\n'
+    CALL putc
+    JMP repl
+
+; --- r <A-D> ---
+do_run:
+    LDI R1, line_buf
+    CALL parse_rule_idx
+    CMPI R0, 0
+    JLT bad_cmd
+    LDI R1, 0                   ; Depth guard (max 8)
+    CALL exec_rule
+    JMP repl
+
+bad_cmd:
+    LDI R1, msg_err
+    CALL puts
+    JMP repl
+
+; ============================================================================
+; exec_rule(R0 = rule_idx 0..3, R1 = depth)
+; ============================================================================
+exec_rule:
+    CMPI R1, 8
+    JGT er_ret
+    PUSH R1
+    PUSH R2
+    PUSH R3
+
+    CALL get_rule_addr
+    MOV R2, R0                  ; R2 = cursor in rule sequence
+er_loop:
+    LDB R3, [R2]
+    CMPI R3, 0
+    JEQ er_done
+
+    ; Check if sub-rule 'A'..'D'
+    CMPI R3, 'A'
+    JLT er_atom
+    CMPI R3, 'D'
+    JGT er_atom
+
+    PUSH R2
+    ADDI R0, R3, -65
+    ADDI R1, R1, 1
+    CALL exec_rule
+    POP R2
+    JMP er_next
+
+er_atom:
+    PUSH R1
+    PUSH R2
+    MOV R1, R3
+    CALL dispatch_atom
+    POP R2
+    POP R1
+
+er_next:
+    ADDI R2, R2, 1
+    JMP er_loop
+
+er_done:
+    POP R3
+    POP R2
+    POP R1
+er_ret:
+    RET
+
+; ============================================================================
+; UNCHANGING PHYSICAL ATOMS (1..9)
+; Physical State in Registers: R7 = X, R8 = Y, R9 = RES
+; ============================================================================
+dispatch_atom:
+    CMPI R1, '1'
+    JEQ atom_set_x_1
+    CMPI R1, '2'
+    JEQ atom_set_y_1
+    CMPI R1, '3'
+    JEQ atom_inc_x
+    CMPI R1, '4'
+    JEQ atom_dec_x
+    CMPI R1, '5'
+    JEQ atom_cmp_xy
+    CMPI R1, '6'
+    JEQ atom_invert_res
+    CMPI R1, '7'
+    JEQ atom_out_res
+    CMPI R1, '8'
+    JEQ atom_out_xy
+    CMPI R1, '9'
+    JEQ atom_swap_ab
+    RET
+
+atom_set_x_1:
+    LDI R7, 1
+    RET
+
+atom_set_y_1:
+    LDI R8, 1
+    RET
+
+atom_inc_x:
+    ADDI R7, R7, 1
+    RET
+
+atom_dec_x:
+    ADDI R7, R7, -1
+    RET
+
+atom_cmp_xy:
+    CMP R7, R8
+    JEQ ac_eq
+    LDI R9, 0
+    RET
+ac_eq:
+    LDI R9, 1
+    RET
+
+atom_invert_res:
+    CMPI R9, 0
+    JEQ air_one
+    LDI R9, 0
+    RET
+air_one:
+    LDI R9, 1
+    RET
+
+atom_out_res:
+    CMPI R9, 0
+    JEQ aor_f
+    LDI R1, msg_true
+    CALL puts
+    RET
+aor_f:
+    LDI R1, msg_false
+    CALL puts
+    RET
+
+atom_out_xy:
+    LDI R1, msg_x
+    CALL puts
+    ADDI R1, R7, '0'
+    CALL putc
+    LDI R1, msg_y
+    CALL puts
+    ADDI R1, R8, '0'
+    CALL putc
+    LDI R1, '\n'
+    CALL putc
+    RET
+
+; Atom 9: Physically swaps the 16-byte wiring of Rule A and Rule B in RAM
+atom_swap_ab:
+    LDI R1, rules_ram           ; Rule A
+    ADDI R2, R1, 16             ; Rule B
+    LDI R3, 16
+as_loop:
+    LDB R4, [R1]
+    LDB R5, [R2]
+    STB [R1], R5
+    STB [R2], R4
+    ADDI R1, R1, 1
+    ADDI R2, R2, 1
+    ADDI R3, R3, -1
+    CMPI R3, 0
+    JNE as_loop
+    RET
+
+; ============================================================================
+; UART I/O Helpers
+; ============================================================================
+putc:
+    PUSH R4
+    LDI R4, 0xF000
+    ST [R4], R1
+    POP R4
+    RET
+
+puts:
+    PUSH R4
+    PUSH R5
+    LDI R4, 0xF000
+puts_loop:
+    LDB R5, [R1]
+    CMPI R5, 0
+    JEQ puts_ret
+    ST [R4], R5
+    ADDI R1, R1, 1
+    JMP puts_loop
+puts_ret:
+    POP R5
+    POP R4
+    RET
+
+gets:
+    MOV R4, R1
+    LDI R5, 0
+gets_poll:
+    LDI R3, 0xF008
+    LD R3, [R3]
+    CMPI R3, 0
+    JEQ gets_poll
+
+    LDI R3, 0xF004
+    LD R3, [R3]
+
+    CMPI R3, 10
+    JEQ gets_enter
+    CMPI R3, 13
+    JEQ gets_enter
+    CMPI R3, 127
+    JEQ gets_bs
+    CMPI R3, 8
+    JEQ gets_bs
+
+    CMP R5, R2
+    JLT gets_store
+    JMP gets_poll
+gets_store:
+    STB [R4], R3
+    ADDI R4, R4, 1
+    ADDI R5, R5, 1
+    LDI R1, 0
+    MOV R1, R3
+    CALL putc
+    JMP gets_poll
+gets_bs:
+    CMPI R5, 0
+    JEQ gets_poll
+    ADDI R4, R4, -1
+    ADDI R5, R5, -1
+    LDI R1, 8
+    CALL putc
+    LDI R1, ' '
+    CALL putc
+    LDI R1, 8
+    CALL putc
+    JMP gets_poll
+gets_enter:
+    LDI R0, 0
+    STB [R4], R0
+    LDI R1, '\n'
+    CALL putc
+    MOV R0, R5
+    RET
+
+; ============================================================================
+; Data & Mutable Rule RAM
+; ============================================================================
+.org 0x3000
+msg_banner:
+    .asciz "=== Mutable Logic Fabric (Physical Atoms 1-9 Unchanged) ===\nType 'h' for atoms & commands.\n"
+msg_prompt:
+    .asciz "fabric> "
+msg_help:
+    .asciz "Atoms: 1:X=1  2:Y=1  3:X++  4:X--  5:CMP(X==Y)  6:NOT  7:OUT  8:OUT_XY  9:SWAP(A,B)\nCmds:  w <A-D> <seq> | r <A-D> | s <A-D> | q\n"
+msg_ok:
+    .asciz "OK\n"
+msg_err:
+    .asciz "ERR\n"
+msg_true:
+    .asciz "  -> TRUE\n"
+msg_false:
+    .asciz "  -> FALSE\n"
+msg_x:
+    .asciz "  X="
+msg_y:
+    .asciz " Y="
+
+.org 0x4000
+rules_ram:
+    ; Rule A (16 bytes): default "1257" -> X=1, Y=1, CMP, OUT
+    .asciz "1257"
+    .space 11
+    ; Rule B (16 bytes): default "125679" -> X=1, Y=1, CMP, NOT, OUT, SWAP(A,B)
+    .asciz "125679"
+    .space 9
+    ; Rule C (16 bytes): empty
+    .space 16
+    ; Rule D (16 bytes): empty
+    .space 16
+
+line_buf:
+    .space 64

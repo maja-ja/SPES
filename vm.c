@@ -1,0 +1,434 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <unistd.h>
+#include <termios.h>
+#include <fcntl.h>
+#include <sys/select.h>
+#include <signal.h>
+#include <sys/time.h>
+
+#define MEM_SIZE 65536
+#define IVT_SYSCALL 0x0000
+#define IVT_TIMER   0x0004
+#define IVT_FAULT   0x0008
+
+// MMIO Addresses
+#define MMIO_UART_TX     0xF000
+#define MMIO_UART_RX     0xF004
+#define MMIO_UART_STATUS 0xF008
+#define MMIO_TIMER_TICK  0xF00C
+#define MMIO_SYS_HALT    0xF010
+
+// Flags
+#define FLAG_Z  (1 << 0)
+#define FLAG_N  (1 << 1)
+#define FLAG_C  (1 << 2)
+#define FLAG_IE (1 << 3)
+
+// Opcodes
+enum {
+    OP_NOP     = 0x00,
+    OP_HLT     = 0x01,
+    OP_MOV     = 0x02,
+    OP_LDI     = 0x03,
+    OP_ADD     = 0x04,
+    OP_ADDI    = 0x05,
+    OP_SUB     = 0x06,
+    OP_MUL     = 0x07,
+    OP_AND     = 0x08,
+    OP_OR      = 0x09,
+    OP_XOR     = 0x0A,
+    OP_SHL     = 0x0B,
+    OP_SHR     = 0x0C,
+    OP_CMP     = 0x0D,
+    OP_CMPI    = 0x0E,
+    OP_LD      = 0x10,
+    OP_ST      = 0x11,
+    OP_LDB     = 0x12,
+    OP_STB     = 0x13,
+    OP_PUSH    = 0x14,
+    OP_POP     = 0x15,
+    OP_JMP     = 0x16,
+    OP_JEQ     = 0x17,
+    OP_JNE     = 0x18,
+    OP_JLT     = 0x19,
+    OP_JGT     = 0x1A,
+    OP_CALL    = 0x1B,
+    OP_RET     = 0x1C,
+    OP_SYSCALL = 0x1D,
+    OP_IRET    = 0x1E,
+    OP_STI     = 0x1F,
+    OP_CLI     = 0x20,
+};
+
+static volatile sig_atomic_t timer_irq_pending = 0;
+
+static void sigalrm_handler(int sig) {
+    (void)sig;
+    timer_irq_pending = 1;
+}
+
+typedef struct {
+    uint32_t r[16];     // R0..R14 general, R15 = SP
+    uint32_t pc;
+    uint32_t flags;
+    uint64_t ticks;
+    bool running;
+    bool faulted;
+    uint8_t mem[MEM_SIZE];
+} VM;
+
+static struct termios orig_termios;
+static bool termios_enabled = false;
+
+static void disable_raw_mode(void) {
+    if (termios_enabled) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
+        termios_enabled = false;
+    }
+}
+
+static void enable_raw_mode(void) {
+    if (!isatty(STDIN_FILENO)) return;
+    tcgetattr(STDIN_FILENO, &orig_termios);
+    atexit(disable_raw_mode);
+    struct termios raw = orig_termios;
+    raw.c_lflag &= ~(ECHO | ICANON);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+    termios_enabled = true;
+}
+
+static int stdin_has_data(void) {
+    fd_set rfds;
+    struct timeval tv = {0, 0};
+    FD_ZERO(&rfds);
+    FD_SET(STDIN_FILENO, &rfds);
+    return select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv) > 0;
+}
+
+static inline int32_t sign_ext18(uint32_t val) {
+    val &= 0x3FFFF;
+    if (val & 0x20000) {
+        return (int32_t)(val | 0xFFFC0000);
+    }
+    return (int32_t)val;
+}
+
+static void trigger_fault(VM *vm, const char *kind, uint32_t addr) {
+    uint32_t handler = (uint32_t)vm->mem[IVT_FAULT] |
+                       ((uint32_t)vm->mem[IVT_FAULT + 1] << 8) |
+                       ((uint32_t)vm->mem[IVT_FAULT + 2] << 16) |
+                       ((uint32_t)vm->mem[IVT_FAULT + 3] << 24);
+    if (handler != 0) {
+        vm->flags &= ~FLAG_IE;
+        vm->pc = handler;
+        vm->faulted = true;
+        return;
+    }
+    fprintf(stderr, "\n[VM FAULT] %s: 0x%04X at PC=0x%04X\n", kind, addr, vm->pc);
+    vm->running = false;
+    vm->faulted = true;
+}
+
+static uint32_t mem_read32(VM *vm, uint32_t addr) {
+    if (addr == MMIO_UART_STATUS) {
+        return stdin_has_data() ? 1 : 0;
+    }
+    if (addr == MMIO_UART_RX) {
+        uint8_t ch = 0;
+        if (stdin_has_data()) {
+            if (read(STDIN_FILENO, &ch, 1) == 1) {
+                return (uint32_t)ch;
+            }
+        }
+        return 0;
+    }
+    if (addr == MMIO_TIMER_TICK) {
+        return (uint32_t)(vm->ticks & 0xFFFFFFFF);
+    }
+    if (addr + 3 >= MEM_SIZE) {
+        trigger_fault(vm, "Read32 out of bounds", addr);
+        return 0;
+    }
+    return (uint32_t)vm->mem[addr] |
+           ((uint32_t)vm->mem[addr + 1] << 8) |
+           ((uint32_t)vm->mem[addr + 2] << 16) |
+           ((uint32_t)vm->mem[addr + 3] << 24);
+}
+
+static void mem_write32(VM *vm, uint32_t addr, uint32_t val) {
+    if (addr == MMIO_UART_TX) {
+        putchar((char)(val & 0xFF));
+        fflush(stdout);
+        return;
+    }
+    if (addr == MMIO_SYS_HALT) {
+        if (val != 0) vm->running = false;
+        return;
+    }
+    if (addr + 3 >= MEM_SIZE) {
+        trigger_fault(vm, "Write32 out of bounds", addr);
+        return;
+    }
+    vm->mem[addr]     = (uint8_t)(val & 0xFF);
+    vm->mem[addr + 1] = (uint8_t)((val >> 8) & 0xFF);
+    vm->mem[addr + 2] = (uint8_t)((val >> 16) & 0xFF);
+    vm->mem[addr + 3] = (uint8_t)((val >> 24) & 0xFF);
+}
+
+static uint8_t mem_read8(VM *vm, uint32_t addr) {
+    if (addr == MMIO_UART_STATUS || addr == MMIO_UART_RX || addr == MMIO_TIMER_TICK) {
+        return (uint8_t)(mem_read32(vm, addr) & 0xFF);
+    }
+    if (addr >= MEM_SIZE) {
+        trigger_fault(vm, "Read8 out of bounds", addr);
+        return 0;
+    }
+    return vm->mem[addr];
+}
+
+static void mem_write8(VM *vm, uint32_t addr, uint8_t val) {
+    if (addr == MMIO_UART_TX) {
+        putchar((char)val);
+        fflush(stdout);
+        return;
+    }
+    if (addr == MMIO_SYS_HALT) {
+        if (val != 0) vm->running = false;
+        return;
+    }
+    if (addr >= MEM_SIZE) {
+        trigger_fault(vm, "Write8 out of bounds", addr);
+        return;
+    }
+    vm->mem[addr] = val;
+}
+
+static void push32(VM *vm, uint32_t val) {
+    vm->r[15] -= 4;
+    mem_write32(vm, vm->r[15], val);
+}
+
+static uint32_t pop32(VM *vm) {
+    uint32_t val = mem_read32(vm, vm->r[15]);
+    vm->r[15] += 4;
+    return val;
+}
+
+static void update_cmp_flags(VM *vm, int32_t a, int32_t b) {
+    int32_t res = a - b;
+    vm->flags &= FLAG_IE; // Preserve Interrupt Enable bit
+    if (res == 0) vm->flags |= FLAG_Z;
+    if (res < 0)  vm->flags |= FLAG_N;
+    if ((uint32_t)a < (uint32_t)b) vm->flags |= FLAG_C;
+}
+
+static void vm_step(VM *vm) {
+    vm->faulted = false;
+    // Check parasitic host timer interrupt (SIGALRM)
+    if ((vm->flags & FLAG_IE) && timer_irq_pending) {
+        timer_irq_pending = 0;
+        uint32_t handler = mem_read32(vm, IVT_TIMER);
+        if (handler != 0) {
+            push32(vm, vm->flags);
+            push32(vm, vm->pc);
+            vm->flags &= ~FLAG_IE;
+            vm->pc = handler;
+            return;
+        }
+    }
+
+    uint32_t inst = mem_read32(vm, vm->pc);
+    if (!vm->running) return;
+
+    uint32_t op  = (inst >> 26) & 0x3F;
+    uint32_t rd  = (inst >> 22) & 0x0F;
+    uint32_t rs1 = (inst >> 18) & 0x0F;
+    uint32_t rs2 = (inst >> 14) & 0x0F;
+    int32_t  imm = sign_ext18(inst & 0x3FFFF);
+    uint32_t uimm = inst & 0x3FFFF;
+
+    vm->pc += 4;
+    vm->ticks++;
+
+    switch (op) {
+        case OP_NOP:
+            break;
+        case OP_HLT:
+            vm->running = false;
+            break;
+        case OP_MOV:
+            vm->r[rd] = vm->r[rs1];
+            break;
+        case OP_LDI:
+            vm->r[rd] = (uint32_t)imm;
+            break;
+        case OP_ADD:
+            vm->r[rd] = vm->r[rs1] + vm->r[rs2];
+            break;
+        case OP_ADDI:
+            vm->r[rd] = vm->r[rs1] + (uint32_t)imm;
+            break;
+        case OP_SUB:
+            vm->r[rd] = vm->r[rs1] - vm->r[rs2];
+            break;
+        case OP_MUL:
+            vm->r[rd] = vm->r[rs1] * vm->r[rs2];
+            break;
+        case OP_AND:
+            vm->r[rd] = vm->r[rs1] & vm->r[rs2];
+            break;
+        case OP_OR:
+            vm->r[rd] = vm->r[rs1] | vm->r[rs2];
+            break;
+        case OP_XOR:
+            vm->r[rd] = vm->r[rs1] ^ vm->r[rs2];
+            break;
+        case OP_SHL:
+            vm->r[rd] = vm->r[rs1] << (vm->r[rs2] & 31);
+            break;
+        case OP_SHR:
+            vm->r[rd] = vm->r[rs1] >> (vm->r[rs2] & 31);
+            break;
+        case OP_CMP:
+            update_cmp_flags(vm, (int32_t)vm->r[rs1], (int32_t)vm->r[rs2]);
+            break;
+        case OP_CMPI:
+            update_cmp_flags(vm, (int32_t)vm->r[rd], imm);
+            break;
+        case OP_LD:
+            vm->r[rd] = mem_read32(vm, vm->r[rs1] + (uint32_t)imm);
+            break;
+        case OP_ST:
+            mem_write32(vm, vm->r[rs1] + (uint32_t)imm, vm->r[rd]);
+            break;
+        case OP_LDB:
+            vm->r[rd] = (uint32_t)mem_read8(vm, vm->r[rs1] + (uint32_t)imm);
+            break;
+        case OP_STB:
+            mem_write8(vm, vm->r[rs1] + (uint32_t)imm, (uint8_t)(vm->r[rd] & 0xFF));
+            break;
+        case OP_PUSH:
+            push32(vm, vm->r[rd]);
+            break;
+        case OP_POP:
+            vm->r[rd] = pop32(vm);
+            break;
+        case OP_JMP:
+            vm->pc = uimm;
+            break;
+        case OP_JEQ:
+            if (vm->flags & FLAG_Z) vm->pc = uimm;
+            break;
+        case OP_JNE:
+            if (!(vm->flags & FLAG_Z)) vm->pc = uimm;
+            break;
+        case OP_JLT:
+            if (vm->flags & FLAG_N) vm->pc = uimm;
+            break;
+        case OP_JGT:
+            if (!(vm->flags & FLAG_Z) && !(vm->flags & FLAG_N)) vm->pc = uimm;
+            break;
+        case OP_CALL:
+            push32(vm, vm->pc);
+            vm->pc = uimm;
+            break;
+        case OP_RET: {
+            uint32_t ret_pc = pop32(vm);
+            if (!vm->faulted) vm->pc = ret_pc;
+            break;
+        }
+        case OP_SYSCALL: {
+            uint32_t handler = mem_read32(vm, IVT_SYSCALL);
+            if (handler == 0) {
+                trigger_fault(vm, "Unhandled SYSCALL", 0);
+            } else {
+                push32(vm, vm->flags);
+                push32(vm, vm->pc);
+                if (!vm->faulted) vm->pc = handler;
+            }
+            break;
+        }
+        case OP_IRET: {
+            uint32_t ret_pc = pop32(vm);
+            uint32_t ret_fl = pop32(vm);
+            if (!vm->faulted) {
+                vm->pc = ret_pc;
+                vm->flags = ret_fl;
+            }
+            break;
+        }
+        case OP_STI:
+            vm->flags |= FLAG_IE;
+            break;
+        case OP_CLI:
+            vm->flags &= ~FLAG_IE;
+            break;
+        default:
+            trigger_fault(vm, "Illegal opcode", op);
+            break;
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "Usage: %s <image.bin>\n", argv[0]);
+        return 1;
+    }
+
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) {
+        perror("Failed to open image");
+        return 1;
+    }
+
+    VM *vm = calloc(1, sizeof(VM));
+    if (!vm) {
+        fclose(f);
+        return 1;
+    }
+
+    size_t n = fread(vm->mem, 1, MEM_SIZE, f);
+    fclose(f);
+    if (n == 0) {
+        fprintf(stderr, "Empty image file.\n");
+        free(vm);
+        return 1;
+    }
+
+    vm->pc = 0x1000;
+    vm->r[15] = 0xEFFC;
+    vm->running = true;
+
+    enable_raw_mode();
+
+    // Parasitize macOS host timer (SIGALRM every 10ms) to drive VM interrupts
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigalrm_handler;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGALRM, &sa, NULL);
+
+    struct itimerval itv;
+    itv.it_interval.tv_sec = 0;
+    itv.it_interval.tv_usec = 10000; // 10ms (100Hz)
+    itv.it_value = itv.it_interval;
+    setitimer(ITIMER_REAL, &itv, NULL);
+
+    while (vm->running) {
+        vm_step(vm);
+        // Yield briefly when polling UART_STATUS to keep CPU usage low
+        if ((vm->ticks & 0xFFF) == 0) {
+            usleep(100);
+        }
+    }
+
+    disable_raw_mode();
+    free(vm);
+    return 0;
+}

@@ -1,0 +1,240 @@
+; ============================================================================
+; raw_exec.spes - Zero-Primitive Raw Memory & Execution Interface
+; No software primitives, no fixed logic, no rule table.
+; Directly writes raw 32-bit words into RAM and sets PC on unchanged vm.c.
+;
+; Commands (hex):
+;   <addr> <val>   - Write 32-bit hex word <val> to RAM[addr]
+;   g <addr>       - Jump PC to <addr>
+;   d <addr>       - Dump 4 words starting at <addr>
+;   q              - Halt
+; ============================================================================
+
+.org 0x0000
+    .word 0x0000
+
+.org 0x1000
+_start:
+    LDI SP, 0xEFFC
+    LDI R1, msg_hdr
+    CALL puts
+
+loop:
+    LDI R1, msg_p
+    CALL puts
+
+    LDI R1, buf
+    LDI R2, 60
+    CALL gets
+    CMPI R0, 0
+    JEQ loop
+
+    LDI R1, buf
+    LDB R2, [R1]
+    CMPI R2, 'q'
+    JEQ halt_now
+    CMPI R2, 'g'
+    JEQ cmd_go
+    CMPI R2, 'd'
+    JEQ cmd_dump
+
+    ; Otherwise: <hex_addr> <hex_val>
+    CALL parse_hex              ; R0 = addr, R1 = advanced ptr
+    MOV R6, R0
+    CALL skip_sp
+    CALL parse_hex              ; R0 = val
+    ST [R6], R0
+    JMP loop
+
+cmd_go:
+    ADDI R1, R1, 1
+    CALL skip_sp
+    CALL parse_hex              ; R0 = target addr
+    ; Patch jump target at go_patch+0? Use stack+RET as indirect jump!
+    PUSH R0
+    RET                         ; Pops R0 into PC -> raw jump with zero primitives!
+
+cmd_dump:
+    ADDI R1, R1, 1
+    CALL skip_sp
+    CALL parse_hex
+    MOV R6, R0
+    LDI R7, 4
+cd_loop:
+    MOV R1, R6
+    CALL print_hex32
+    LDI R1, 0x3A                ; ':'
+    CALL putc
+    LD R1, [R6]
+    CALL print_hex32
+    LDI R1, '\n'
+    CALL putc
+    ADDI R6, R6, 4
+    ADDI R7, R7, -1
+    CMPI R7, 0
+    JNE cd_loop
+    JMP loop
+
+halt_now:
+    LDI R4, 0xF010
+    LDI R5, 1
+    ST [R4], R5
+    HLT
+
+; --- Hex parsing & printing ---
+skip_sp:
+    LDB R2, [R1]
+    CMPI R2, ' '
+    JNE ss_ret
+    ADDI R1, R1, 1
+    JMP skip_sp
+ss_ret:
+    RET
+
+parse_hex:
+    LDI R0, 0
+ph_loop:
+    LDB R2, [R1]
+    CMPI R2, 0
+    JEQ ph_ret
+    CMPI R2, ' '
+    JEQ ph_ret
+
+    ; '0'..'9'
+    CMPI R2, '0'
+    JLT ph_ret
+    CMPI R2, '9'
+    JGT ph_upper
+    ADDI R2, R2, -48
+    JMP ph_acc
+ph_upper:
+    CMPI R2, 'A'
+    JLT ph_ret
+    CMPI R2, 'F'
+    JGT ph_lower
+    ADDI R2, R2, -55
+    JMP ph_acc
+ph_lower:
+    CMPI R2, 'a'
+    JLT ph_ret
+    CMPI R2, 'f'
+    JGT ph_ret
+    ADDI R2, R2, -87
+ph_acc:
+    LDI R3, 4
+    SHL R0, R0, R3
+    OR R0, R0, R2
+    ADDI R1, R1, 1
+    JMP ph_loop
+ph_ret:
+    RET
+
+print_hex32:
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    MOV R2, R1
+    LDI R3, 28
+px_loop:
+    SHR R4, R2, R3
+    LDI R1, 15
+    AND R4, R4, R1
+    CMPI R4, 10
+    JLT px_dig
+    ADDI R1, R4, 55             ; 'A' - 10
+    JMP px_out
+px_dig:
+    ADDI R1, R4, 48             ; '0'
+px_out:
+    CALL putc
+    CMPI R3, 0
+    JEQ px_done
+    ADDI R3, R3, -4
+    JMP px_loop
+px_done:
+    POP R4
+    POP R3
+    POP R2
+    RET
+
+; --- Raw UART I/O ---
+putc:
+    PUSH R4
+    LDI R4, 0xF000
+    ST [R4], R1
+    POP R4
+    RET
+
+puts:
+    PUSH R4
+    PUSH R5
+    LDI R4, 0xF000
+ps_l:
+    LDB R5, [R1]
+    CMPI R5, 0
+    JEQ ps_r
+    ST [R4], R5
+    ADDI R1, R1, 1
+    JMP ps_l
+ps_r:
+    POP R5
+    POP R4
+    RET
+
+gets:
+    MOV R4, R1
+    LDI R5, 0
+gs_poll:
+    LDI R3, 0xF008
+    LD R3, [R3]
+    CMPI R3, 0
+    JEQ gs_poll
+    LDI R3, 0xF004
+    LD R3, [R3]
+    CMPI R3, 10
+    JEQ gs_ent
+    CMPI R3, 13
+    JEQ gs_ent
+    CMPI R3, 127
+    JEQ gs_bs
+    CMPI R3, 8
+    JEQ gs_bs
+    CMP R5, R2
+    JLT gs_st
+    JMP gs_poll
+gs_st:
+    STB [R4], R3
+    ADDI R4, R4, 1
+    ADDI R5, R5, 1
+    MOV R1, R3
+    CALL putc
+    JMP gs_poll
+gs_bs:
+    CMPI R5, 0
+    JEQ gs_poll
+    ADDI R4, R4, -1
+    ADDI R5, R5, -1
+    LDI R1, 8
+    CALL putc
+    LDI R1, ' '
+    CALL putc
+    LDI R1, 8
+    CALL putc
+    JMP gs_poll
+gs_ent:
+    LDI R0, 0
+    STB [R4], R0
+    LDI R1, '\n'
+    CALL putc
+    MOV R0, R5
+    RET
+
+.org 0x3000
+msg_hdr:
+    .asciz "Raw RAM/PC Monitor (Zero Primitives)\n<addr> <val> | g <addr> | d <addr> | q\n"
+msg_p:
+    .asciz "> "
+
+.org 0x4000
+buf:
+    .space 64

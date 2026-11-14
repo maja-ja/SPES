@@ -1,0 +1,414 @@
+; ============================================================================
+; spes.spes - SPES: 0/1 Sequence Field on Unchanged Physical Substrate
+;
+; Multiple 0/1 sequences live in a 32-slot field (0x5000).
+; Every cycle, two 0/1 sequences collide (bitwise XOR/rotate) and the
+; resulting 0/1 sequence is executed directly by the CPU inside `arena`.
+; - Hardware Fault (IVT[2]) catches illegal/out-of-bounds 0/1 sequences.
+; - Host Timer (IVT[1], macOS SIGALRM) acts as energy cutoff for loops.
+; - Any keypress (except 'q' to quit) injects external 0/1 bits into the field.
+; ============================================================================
+
+.org 0x0000
+    .word 0x0000                ; IVT[0]: SYSCALL (unused)
+    .word timer_irq_handler     ; IVT[1]: Energy cutoff (macOS SIGALRM)
+    .word fault_handler         ; IVT[2]: Hardware fault trap
+
+.org 0x1000
+_start:
+    LDI SP, 0xEFFC
+    LDI R1, msg_banner
+    CALL puts
+
+    ; Seed PRNG with hardware TIMER_TICK
+    LDI R4, 0xF00C
+    LD R0, [R4]
+    ADDI R0, R0, 0x1357
+    LDI R1, prng_state
+    ST [R1], R0
+
+    LDI R1, gen_count
+    LDI R0, 0
+    ST [R1], R0
+    LDI R1, surv_count
+    ST [R1], R0
+    LDI R1, fault_count
+    ST [R1], R0
+    LDI R1, in_arena
+    ST [R1], R0
+
+field_loop:
+    ; Check external 0/1 input (UART)
+    LDI R4, 0xF008
+    LD R3, [R4]
+    CMPI R3, 0
+    JEQ no_input
+
+    LDI R4, 0xF004
+    LD R3, [R4]
+    CMPI R3, 'q'
+    JEQ halt_spes
+
+    ; Perturb field[0] with external 8-bit 0/1 input
+    LDI R4, field_mem
+    LD R5, [R4]
+    XOR R5, R5, R3
+    ST [R4], R5
+
+no_input:
+    ; Increment generation
+    LDI R4, gen_count
+    LD R5, [R4]
+    ADDI R5, R5, 1
+    ST [R4], R5
+
+    ; Pick index i (0..31)
+    CALL next_rand
+    LDI R1, 31
+    AND R6, R0, R1              ; R6 = i
+
+    ; Pick index j (0..31)
+    CALL next_rand
+    LDI R1, 31
+    AND R7, R0, R1              ; R7 = j
+
+    ; Pick target slot k (0..31)
+    CALL next_rand
+    LDI R1, 31
+    AND R8, R0, R1              ; R8 = k
+
+    ; Load A = field[i], B = field[j]
+    LDI R2, 4
+    LDI R3, field_mem
+
+    MUL R4, R6, R2
+    ADD R4, R4, R3
+    LD R9, [R4]                 ; R9 = A
+
+    MUL R4, R7, R2
+    ADD R4, R4, R3
+    LD R10, [R4]                ; R10 = B
+
+    ; Bit-level interaction: rotate R9 by 3 and XOR with R10
+    LDI R1, 3
+    SHL R11, R9, R1
+    LDI R1, 29
+    SHR R12, R9, R1
+    OR R11, R11, R12
+    XOR R11, R11, R10           ; R11 = new 0/1 sequence
+
+    ; Prepare arena: [R11, RET (0x70000000)]
+    LDI R4, arena
+    ST [R4], R11
+    LDI R5, 0x7000
+    LDI R1, 16
+    SHL R5, R5, R1              ; 0x70000000 = RET
+    ST [R4 + 4], R5
+
+    ; Save SP and enter arena with watchdog enabled
+    LDI R4, saved_sp
+    ST [R4], SP
+    LDI R4, saved_k
+    ST [R4], R8
+    LDI R4, saved_seq
+    ST [R4], R11
+
+    LDI R4, in_arena
+    LDI R5, 1
+    ST [R4], R5
+
+    STI
+    CALL arena
+
+    ; Survived cleanly!
+    CLI
+    LDI R4, in_arena
+    LDI R5, 0
+    ST [R4], R5
+
+    LDI R4, surv_count
+    LD R5, [R4]
+    ADDI R5, R5, 1
+    ST [R4], R5
+
+    ; Write surviving 0/1 sequence into field[k]
+    LDI R4, saved_k
+    LD R8, [R4]
+    LDI R4, saved_seq
+    LD R11, [R4]
+    LDI R2, 4
+    MUL R4, R8, R2
+    LDI R3, field_mem
+    ADD R4, R4, R3
+    ST [R4], R11
+    JMP after_exec
+
+fault_handler:
+timer_irq_handler:
+    CLI
+    LDI R4, in_arena
+    LD R5, [R4]
+    CMPI R5, 0
+    JEQ irq_ignore
+
+    LDI R5, 0
+    ST [R4], R5
+
+    ; Restore clean kernel stack
+    LDI R4, saved_sp
+    LD SP, [R4]
+
+    LDI R4, fault_count
+    LD R5, [R4]
+    ADDI R5, R5, 1
+    ST [R4], R5
+    JMP after_exec
+
+irq_ignore:
+    IRET
+
+after_exec:
+    ; Print status every 16 generations (gen & 0x0F == 0)
+    LDI R4, gen_count
+    LD R5, [R4]
+    LDI R1, 15
+    AND R0, R5, R1
+    CMPI R0, 0
+    JNE field_loop
+
+    LDI R1, msg_gen
+    CALL puts
+    MOV R1, R5
+    CALL print_uint
+
+    LDI R1, msg_surv
+    CALL puts
+    LDI R4, surv_count
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, msg_flt
+    CALL puts
+    LDI R4, fault_count
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, msg_sample
+    CALL puts
+    LDI R4, field_mem
+    LD R1, [R4]
+    CALL print_bin32
+
+    LDI R1, '\n'
+    CALL putc
+    JMP field_loop
+
+halt_spes:
+    LDI R1, msg_halt
+    CALL puts
+    LDI R4, 0xF010
+    LDI R5, 1
+    ST [R4], R5
+    HLT
+
+; ============================================================================
+; PRNG (xorshift32)
+; ============================================================================
+next_rand:
+    LDI R4, prng_state
+    LD R0, [R4]
+    LDI R1, 13
+    SHL R2, R0, R1
+    XOR R0, R0, R2
+    LDI R1, 17
+    SHR R2, R0, R1
+    XOR R0, R0, R2
+    LDI R1, 5
+    SHL R2, R0, R1
+    XOR R0, R0, R2
+    ST [R4], R0
+    RET
+
+; ============================================================================
+; Execution Arena (separate from kernel code)
+; ============================================================================
+.org 0x2000
+arena:
+    NOP
+    RET
+
+; ============================================================================
+; Output Helpers
+; ============================================================================
+putc:
+    PUSH R4
+    LDI R4, 0xF000
+    ST [R4], R1
+    POP R4
+    RET
+
+puts:
+    PUSH R4
+    PUSH R5
+    LDI R4, 0xF000
+ps_l:
+    LDB R5, [R1]
+    CMPI R5, 0
+    JEQ ps_r
+    ST [R4], R5
+    ADDI R1, R1, 1
+    JMP ps_l
+ps_r:
+    POP R5
+    POP R4
+    RET
+
+print_bin32:
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    MOV R2, R1
+    LDI R3, 31
+pb_l:
+    SHR R4, R2, R3
+    LDI R1, 1
+    AND R4, R4, R1
+    ADDI R1, R4, 48
+    CALL putc
+    CMPI R3, 0
+    JEQ pb_d
+    ADDI R3, R3, -1
+    JMP pb_l
+pb_d:
+    POP R4
+    POP R3
+    POP R2
+    RET
+
+print_uint:
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    CMPI R1, 0
+    JNE pu_nz
+    LDI R1, '0'
+    CALL putc
+    JMP pu_dn
+pu_nz:
+    LDI R2, pow10
+    LDI R3, 0
+pu_o:
+    LD R4, [R2]
+    CMPI R4, 0
+    JEQ pu_dn
+    LDI R5, 0
+pu_d:
+    CMP R1, R4
+    JLT pu_dd
+    SUB R1, R1, R4
+    ADDI R5, R5, 1
+    JMP pu_d
+pu_dd:
+    CMPI R5, 0
+    JNE pu_em
+    CMPI R3, 0
+    JEQ pu_nx
+pu_em:
+    LDI R3, 1
+    PUSH R1
+    ADDI R1, R5, '0'
+    CALL putc
+    POP R1
+pu_nx:
+    ADDI R2, R2, 4
+    JMP pu_o
+pu_dn:
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    RET
+
+; ============================================================================
+; Data & 0/1 Field (0x5000)
+; ============================================================================
+.org 0x3000
+pow10:
+    .word 1000000000
+    .word 100000000
+    .word 10000000
+    .word 1000000
+    .word 100000
+    .word 10000
+    .word 1000
+    .word 100
+    .word 10
+    .word 1
+    .word 0
+
+msg_banner:
+    .asciz "=== SPES: 0/1 Sequence Field (Press any key to perturb, 'q' to quit) ===\n"
+msg_gen:
+    .asciz "Gen "
+msg_surv:
+    .asciz " | Survived: "
+msg_flt:
+    .asciz " | Faulted: "
+msg_sample:
+    .asciz " | Field[0]: "
+msg_halt:
+    .asciz "SPES halted.\n"
+
+.org 0x4000
+prng_state:
+    .word 0
+gen_count:
+    .word 0
+surv_count:
+    .word 0
+fault_count:
+    .word 0
+in_arena:
+    .word 0
+saved_sp:
+    .word 0
+saved_k:
+    .word 0
+saved_seq:
+    .word 0
+
+.org 0x5000
+field_mem:
+    .word 0x0C400001
+    .word 0x00000000
+    .word 0x10448000
+    .word 0x08000000
+    .word 0x14880001
+    .word 0x18884000
+    .word 0x20884000
+    .word 0x24884000
+    .word 0x28884000
+    .word 0x2C884001
+    .word 0x30884001
+    .word 0x34440000
+    .word 0x0C800002
+    .word 0x0CC00003
+    .word 0x10C48000
+    .word 0x0000000F
+    .word 0x0C400005
+    .word 0x1C884000
+    .word 0x20448000
+    .word 0x24448000
+    .word 0x28448000
+    .word 0x000000FF
+    .word 0x0C800001
+    .word 0x14440001
+    .word 0x1444FFFF
+    .word 0x38400000
+    .word 0x00000000
+    .word 0x0C400000
+    .word 0x10444000
+    .word 0x18444000
+    .word 0x28444000
+    .word 0x04000000

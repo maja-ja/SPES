@@ -1,0 +1,7 @@
+# Compiled native executables
+vm
+tone
+*.o
+
+# macOS system files
+.DS_Store

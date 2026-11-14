@@ -1,0 +1,243 @@
+; ============================================================================
+; chain_exec.spes - Combine multiple unchanging machine-code fragments
+; No hardware changes, no software primitives, no arbitrary RAM writes.
+; Combines existing machine-code addresses via the stack (RET-chaining).
+;
+; Commands (hex addresses):
+;   l              - List existing machine-code blocks (addr..end)
+;   c <a1> <a2>... - Combine & execute machine-code addresses in order
+;   q              - Halt
+; ============================================================================
+
+.org 0x0000
+    .word 0x0000
+
+.org 0x1000
+_start:
+    LDI SP, 0xEFFC
+    LDI R1, msg_hdr
+    CALL puts
+
+loop:
+    LDI R1, msg_p
+    CALL puts
+
+    LDI R1, buf
+    LDI R2, 60
+    CALL gets
+    CMPI R0, 0
+    JEQ loop
+
+    LDI R1, buf
+    LDB R2, [R1]
+    CMPI R2, 'q'
+    JEQ halt_now
+    CMPI R2, 'l'
+    JEQ cmd_list
+    CMPI R2, 'c'
+    JEQ cmd_combine
+
+    JMP loop
+
+cmd_list:
+    LDI R1, msg_list
+    CALL puts
+    JMP loop
+
+cmd_combine:
+    ADDI R1, R1, 1
+    ; Parse up to 16 hex addresses into addr_list[0..15]
+    LDI R6, addr_list
+    LDI R7, 0                   ; count
+cc_parse:
+    CALL skip_sp
+    LDB R2, [R1]
+    CMPI R2, 0
+    JEQ cc_push
+    CMPI R7, 15
+    JEQ cc_push
+    CALL parse_hex
+    ST [R6], R0
+    ADDI R6, R6, 4
+    ADDI R7, R7, 1
+    JMP cc_parse
+
+cc_push:
+    CMPI R7, 0
+    JEQ loop
+    ; Push return-to-loop address first, then push chain in reverse order
+    LDI R0, loop
+    PUSH R0
+cc_rev:
+    ADDI R6, R6, -4
+    LD R0, [R6]
+    PUSH R0
+    ADDI R7, R7, -1
+    CMPI R7, 0
+    JNE cc_rev
+    RET                         ; Enter first machine-code address!
+
+halt_now:
+    LDI R4, 0xF010
+    LDI R5, 1
+    ST [R4], R5
+    HLT
+
+; ============================================================================
+; Existing Unchanging Machine-Code Blocks (0x2000+)
+; ============================================================================
+.org 0x2000
+mc_block_a:
+    LDI R1, 1                   ; 0x2000
+    LDI R2, 2                   ; 0x2004
+    ADD R1, R1, R2              ; 0x2008
+    RET                         ; 0x200C
+
+mc_block_b:
+    LDI R4, 0xF000              ; 0x2010
+    ADDI R1, R1, 48             ; 0x2014
+    ST [R4], R1                 ; 0x2018
+    LDI R1, 10                  ; 0x201C
+    ST [R4], R1                 ; 0x2020
+    RET                         ; 0x2024
+
+mc_block_c:
+    LDI R1, 5                   ; 0x2028
+    SUB R1, R1, R2              ; 0x202C
+    RET                         ; 0x2030
+
+mc_block_d:
+    LDI R2, 3                   ; 0x2034
+    MUL R1, R1, R2              ; 0x2038
+    RET                         ; 0x203C
+
+; --- Hex & UART helpers ---
+skip_sp:
+    LDB R2, [R1]
+    CMPI R2, ' '
+    JNE ss_r
+    ADDI R1, R1, 1
+    JMP skip_sp
+ss_r:
+    RET
+
+parse_hex:
+    LDI R0, 0
+ph_l:
+    LDB R2, [R1]
+    CMPI R2, 0
+    JEQ ph_r
+    CMPI R2, ' '
+    JEQ ph_r
+    CMPI R2, '0'
+    JLT ph_r
+    CMPI R2, '9'
+    JGT ph_u
+    ADDI R2, R2, -48
+    JMP ph_a
+ph_u:
+    CMPI R2, 'A'
+    JLT ph_r
+    CMPI R2, 'F'
+    JGT ph_lo
+    ADDI R2, R2, -55
+    JMP ph_a
+ph_lo:
+    CMPI R2, 'a'
+    JLT ph_r
+    CMPI R2, 'f'
+    JGT ph_r
+    ADDI R2, R2, -87
+ph_a:
+    LDI R3, 4
+    SHL R0, R0, R3
+    OR R0, R0, R2
+    ADDI R1, R1, 1
+    JMP ph_l
+ph_r:
+    RET
+
+putc:
+    PUSH R4
+    LDI R4, 0xF000
+    ST [R4], R1
+    POP R4
+    RET
+
+puts:
+    PUSH R4
+    PUSH R5
+    LDI R4, 0xF000
+ps_l:
+    LDB R5, [R1]
+    CMPI R5, 0
+    JEQ ps_r
+    ST [R4], R5
+    ADDI R1, R1, 1
+    JMP ps_l
+ps_r:
+    POP R5
+    POP R4
+    RET
+
+gets:
+    MOV R4, R1
+    LDI R5, 0
+gs_poll:
+    LDI R3, 0xF008
+    LD R3, [R3]
+    CMPI R3, 0
+    JEQ gs_poll
+    LDI R3, 0xF004
+    LD R3, [R3]
+    CMPI R3, 10
+    JEQ gs_ent
+    CMPI R3, 13
+    JEQ gs_ent
+    CMPI R3, 127
+    JEQ gs_bs
+    CMPI R3, 8
+    JEQ gs_bs
+    CMP R5, R2
+    JLT gs_st
+    JMP gs_poll
+gs_st:
+    STB [R4], R3
+    ADDI R4, R4, 1
+    ADDI R5, R5, 1
+    MOV R1, R3
+    CALL putc
+    JMP gs_poll
+gs_bs:
+    CMPI R5, 0
+    JEQ gs_poll
+    ADDI R4, R4, -1
+    ADDI R5, R5, -1
+    LDI R1, 8
+    CALL putc
+    LDI R1, ' '
+    CALL putc
+    LDI R1, 8
+    CALL putc
+    JMP gs_poll
+gs_ent:
+    LDI R0, 0
+    STB [R4], R0
+    LDI R1, '\n'
+    CALL putc
+    MOV R0, R5
+    RET
+
+.org 0x3000
+msg_hdr:
+    .asciz "Machine-Code Combiner (Unchanged Code, No Primitives)\nl | c <hex_addr...> | q\n"
+msg_p:
+    .asciz "chain> "
+msg_list:
+    .asciz "2000..200C (A) | 2010..2024 (B) | 2028..2030 (C) | 2034..203C (D)\n"
+
+.org 0x4000
+buf:
+    .space 64
+addr_list:
+    .space 64

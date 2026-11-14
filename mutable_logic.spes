@@ -1,0 +1,183 @@
+; ============================================================================
+; mutable_logic.spes
+; Physical layer (vm.c) is 100% UNCHANGED.
+; Uses fixed physical instructions (LD/ST/CMP/JMP) to piece together a
+; mutable logic layer that invalidates classical logic at runtime.
+; ============================================================================
+
+.org 0x0000
+    .word 0x0000                ; Unused IVT
+
+.org 0x1000
+_start:
+    LDI SP, 0xEFFC
+
+    LDI R1, msg_init
+    CALL puts
+
+    ; ------------------------------------------------------------------------
+    ; Phase 1: Law of Identity (A == A)
+    ; Call the exact same identity_check(1, 1) twice.
+    ; Physical code mutates its own comparison target during execution.
+    ; ------------------------------------------------------------------------
+    LDI R1, 1
+    LDI R2, 1
+    CALL identity_check         ; 1st call: 1 == 1 -> TRUE
+    CALL report_bool
+
+    LDI R1, 1
+    LDI R2, 1
+    CALL identity_check         ; 2nd call: same inputs, physical code mutated -> FALSE
+    CALL report_bool
+
+    ; ------------------------------------------------------------------------
+    ; Phase 2: Law of Non-Contradiction (P AND NOT P)
+    ; Uses a mutable logic gate table in memory.
+    ; ------------------------------------------------------------------------
+    LDI R1, msg_p2
+    CALL puts
+
+    ; Rewrite the NOT gate routine in memory to behave as PASS (NOP)
+    ; NOP opcode = 0x00000000
+    LDI R4, not_gate_inst
+    LDI R5, 0x00000000          ; NOP machine code
+    ST [R4], R5                 ; Self-modifying code: patch instruction in RAM
+
+    LDI R1, 1                   ; P = 1
+    CALL eval_p_and_not_p       ; Evaluates P and NOT(P) -> both TRUE!
+    CALL report_bool
+
+    ; ------------------------------------------------------------------------
+    ; Phase 3: Law of Excluded Middle (if / else)
+    ; Patch the conditional branch instruction (JEQ -> NOP) at runtime,
+    ; causing execution to fall through BOTH branches sequentially.
+    ; ------------------------------------------------------------------------
+    LDI R1, msg_p3
+    CALL puts
+
+    LDI R4, branch_site
+    LDI R5, 0x00000000          ; Overwrite JEQ with NOP
+    ST [R4], R5
+
+    LDI R1, 1
+    CMPI R1, 0                  ; False condition
+branch_site:
+    JEQ branch_else             ; Physically overwritten with NOP!
+branch_then:
+    LDI R1, msg_then
+    CALL puts
+    ; Also overwrite the JMP skip_else with NOP so BOTH branches execute!
+    LDI R4, skip_site
+    LDI R5, 0x00000000
+    ST [R4], R5
+skip_site:
+    JMP branch_done
+branch_else:
+    LDI R1, msg_else
+    CALL puts
+branch_done:
+
+    ; ------------------------------------------------------------------------
+    ; Phase 4: "No Problem" Proposition Self-Invalidation
+    ; ------------------------------------------------------------------------
+    LDI R1, msg_done
+    CALL puts
+
+    LDI R4, 0xF010              ; MMIO_SYS_HALT
+    LDI R5, 1
+    ST [R4], R5
+    HLT
+
+; ============================================================================
+; identity_check(R1, R2) -> R0 (1 if equal, 0 if not)
+; Mutates its own instruction stream on first run!
+; ============================================================================
+identity_check:
+    CMP R1, R2
+    JEQ id_eq
+    LDI R0, 0
+    RET
+id_eq:
+    ; Self-modify: patch identity_check+4 (JEQ id_eq) to NOP (0x00000000)
+    ; Next call to identity_check(1, 1) will fall through to LDI R0, 0 -> FALSE!
+    LDI R4, identity_check
+    ADDI R4, R4, 4
+    LDI R5, 0x00000000          ; NOP
+    ST [R4], R5
+    LDI R0, 1
+    RET
+
+; ============================================================================
+; eval_p_and_not_p(R1) -> R0
+; ============================================================================
+eval_p_and_not_p:
+    PUSH R1
+    ; Check P == 1
+    CMPI R1, 1
+    JNE ep_false
+    ; Call mutable NOT gate
+    CALL mutable_not
+    CMPI R0, 1
+    JNE ep_false
+    LDI R0, 1
+    POP R1
+    RET
+ep_false:
+    LDI R0, 0
+    POP R1
+    RET
+
+mutable_not:
+    LDI R0, 0
+not_gate_inst:
+    JMP not_ret                 ; Originally returns 0; patched to NOP at runtime!
+    MOV R0, R1                  ; Falls through when patched -> returns P (1)
+not_ret:
+    RET
+
+; ============================================================================
+; Output Helpers
+; ============================================================================
+puts:
+    LDI R4, 0xF000
+puts_loop:
+    LDB R5, [R1]
+    CMPI R5, 0
+    JEQ puts_ret
+    ST [R4], R5
+    ADDI R1, R1, 1
+    JMP puts_loop
+puts_ret:
+    RET
+
+report_bool:
+    CMPI R0, 0
+    JEQ rb_false
+    LDI R1, msg_true
+    CALL puts
+    RET
+rb_false:
+    LDI R1, msg_false
+    CALL puts
+    RET
+
+; ============================================================================
+; Data
+; ============================================================================
+.org 0x3000
+msg_init:
+    .asciz "[Physical VM unchanged] Testing Law of Identity (1 == 1):\n"
+msg_p2:
+    .asciz "Testing Non-Contradiction (P AND NOT P):\n"
+msg_p3:
+    .asciz "Testing Excluded Middle (if / else):\n"
+msg_then:
+    .asciz "  -> Executed THEN branch\n"
+msg_else:
+    .asciz "  -> Executed ELSE branch\n"
+msg_true:
+    .asciz "  -> Result: TRUE\n"
+msg_false:
+    .asciz "  -> Result: FALSE\n"
+msg_done:
+    .asciz "All classical logic checks invalidated on unchanged physical VM.\n"

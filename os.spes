@@ -1,0 +1,546 @@
+; ============================================================================
+; SPES-OS v0.1 - A Custom Operating System in SPES-32 Assembly
+; ============================================================================
+
+; --- Interrupt Vector Table (IVT) ---
+.org 0x0000
+    .word syscall_handler       ; Vector 0: SYSCALL
+    .word timer_irq_handler     ; Vector 1: Timer IRQ (hosted by macOS SIGALRM)
+
+; --- Kernel Entry Point ---
+.org 0x1000
+_start:
+    LDI SP, 0xEFFC              ; Initialize Task 0 (Shell) Stack
+
+    ; Initialize Task 1 (Background Worker) stack frame at 0xDFF0
+    LDI R0, 0xDFF0
+    ADDI R0, R0, -4
+    LDI R1, 8                   ; Initial FLAGS (FLAG_IE = 8)
+    ST [R0], R1
+    ADDI R0, R0, -4
+    LDI R1, bg_task             ; Initial PC
+    ST [R0], R1
+    ; Push 15 zeroed registers (R0..R14)
+    LDI R2, 15
+    LDI R1, 0
+init_t1_regs:
+    ADDI R0, R0, -4
+    ST [R0], R1
+    ADDI R2, R2, -1
+    CMPI R2, 0
+    JNE init_t1_regs
+
+    LDI R1, task_sp
+    ST [R1 + 4], R0             ; task_sp[1] = R0
+
+    LDI R1, current_task
+    LDI R0, 0
+    ST [R1], R0                 ; current_task = 0
+
+    STI                         ; Enable parasitic timer interrupts!
+
+    ; Print Boot Banner using SYSCALL 1 (SYS_PUTS)
+    LDI R0, 1
+    LDI R1, msg_banner
+    SYSCALL
+
+shell_loop:
+    ; Print prompt "spes> "
+    LDI R0, 1
+    LDI R1, msg_prompt
+    SYSCALL
+
+    ; Read command line into cmd_buf (max 63 chars)
+    LDI R0, 2
+    LDI R1, cmd_buf
+    LDI R2, 63
+    SYSCALL
+
+    ; Ignore empty line (R0 == 0)
+    CMPI R0, 0
+    JEQ shell_loop
+
+    ; Check "help"
+    LDI R1, cmd_buf
+    LDI R2, cmd_help
+    CALL strcmp
+    CMPI R0, 0
+    JEQ do_help
+
+    ; Check "info"
+    LDI R1, cmd_buf
+    LDI R2, cmd_info
+    CALL strcmp
+    CMPI R0, 0
+    JEQ do_info
+
+    ; Check "ticks"
+    LDI R1, cmd_buf
+    LDI R2, cmd_ticks
+    CALL strcmp
+    CMPI R0, 0
+    JEQ do_ticks
+
+    ; Check "bg"
+    LDI R1, cmd_buf
+    LDI R2, cmd_bg
+    CALL strcmp
+    CMPI R0, 0
+    JEQ do_bg
+
+    ; Check "clear"
+    LDI R1, cmd_buf
+    LDI R2, cmd_clear
+    CALL strcmp
+    CMPI R0, 0
+    JEQ do_clear
+
+    ; Check "halt"
+    LDI R1, cmd_buf
+    LDI R2, cmd_halt
+    CALL strcmp
+    CMPI R0, 0
+    JEQ do_halt
+
+    ; Check "echo " (5 chars)
+    LDI R1, cmd_buf
+    LDI R2, cmd_echo
+    LDI R3, 5
+    CALL strncmp
+    CMPI R0, 0
+    JEQ do_echo
+
+    ; Unknown command
+    LDI R0, 1
+    LDI R1, msg_unknown
+    SYSCALL
+    JMP shell_loop
+
+do_help:
+    LDI R0, 1
+    LDI R1, msg_help
+    SYSCALL
+    JMP shell_loop
+
+do_info:
+    LDI R0, 1
+    LDI R1, msg_info
+    SYSCALL
+    JMP shell_loop
+
+do_ticks:
+    LDI R0, 1
+    LDI R1, msg_ticks_lbl
+    SYSCALL
+
+    LDI R0, 3                   ; SYS_TICKS
+    SYSCALL
+    MOV R1, R0
+    CALL print_uint
+
+    LDI R0, 0
+    LDI R1, '\n'
+    SYSCALL
+    JMP shell_loop
+
+do_bg:
+    LDI R0, 1
+    LDI R1, msg_bg_lbl
+    SYSCALL
+
+    LDI R2, bg_counter
+    LD R1, [R2]
+    CALL print_uint
+
+    LDI R0, 0
+    LDI R1, '\n'
+    SYSCALL
+    JMP shell_loop
+
+do_echo:
+    LDI R0, 1
+    LDI R1, cmd_buf
+    ADDI R1, R1, 5              ; Skip "echo "
+    SYSCALL
+
+    LDI R0, 0
+    LDI R1, '\n'
+    SYSCALL
+    JMP shell_loop
+
+do_clear:
+    LDI R0, 1
+    LDI R1, msg_clear
+    SYSCALL
+    JMP shell_loop
+
+do_halt:
+    LDI R0, 1
+    LDI R1, msg_halt
+    SYSCALL
+
+    LDI R0, 99                  ; SYS_HALT
+    SYSCALL
+    HLT
+
+; ============================================================================
+; Timer IRQ Handler (Invoked via IVT[1], driven by macOS SIGALRM)
+; Performs preemptive context switch between Task 0 (Shell) and Task 1 (BG)
+; ============================================================================
+timer_irq_handler:
+    PUSH R0
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    PUSH R6
+    PUSH R7
+    PUSH R8
+    PUSH R9
+    PUSH R10
+    PUSH R11
+    PUSH R12
+    PUSH R13
+    PUSH R14
+
+    ; Save current task's SP
+    LDI R0, current_task
+    LD R1, [R0]                 ; R1 = 0 or 1
+    LDI R2, 4
+    MUL R2, R1, R2              ; R2 = R1 * 4
+    LDI R3, task_sp
+    ADD R3, R3, R2
+    ST [R3], SP                 ; task_sp[current_task] = SP
+
+    ; Toggle task: R1 = R1 ^ 1
+    LDI R4, 1
+    XOR R1, R1, R4
+    ST [R0], R1                 ; current_task = new task
+
+    ; Load new task's SP
+    LDI R2, 4
+    MUL R2, R1, R2
+    LDI R3, task_sp
+    ADD R3, R3, R2
+    LD SP, [R3]                 ; SP = task_sp[new_task]
+
+    POP R14
+    POP R13
+    POP R12
+    POP R11
+    POP R10
+    POP R9
+    POP R8
+    POP R7
+    POP R6
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    POP R0
+    IRET
+
+; ============================================================================
+; Task 1: Background Worker Task
+; ============================================================================
+bg_task:
+    LDI R0, bg_counter
+bg_loop:
+    LD R1, [R0]
+    ADDI R1, R1, 1
+    ST [R0], R1
+    JMP bg_loop
+
+; ============================================================================
+; SYSCALL Handler (Invoked via IVT[0])
+; R0 = syscall number, R1..R3 = arguments, R0 = return value
+; ============================================================================
+syscall_handler:
+    PUSH R4
+    PUSH R5
+
+    CMPI R0, 0
+    JEQ sys_putc
+    CMPI R0, 1
+    JEQ sys_puts
+    CMPI R0, 2
+    JEQ sys_gets
+    CMPI R0, 3
+    JEQ sys_ticks
+    CMPI R0, 99
+    JEQ sys_halt
+    JMP sys_done
+
+sys_putc:
+    LDI R4, 0xF000              ; MMIO_UART_TX
+    ST [R4], R1
+    JMP sys_done
+
+sys_puts:
+    LDI R4, 0xF000              ; MMIO_UART_TX
+sys_puts_loop:
+    LDB R5, [R1]
+    CMPI R5, 0
+    JEQ sys_done
+    ST [R4], R5
+    ADDI R1, R1, 1
+    JMP sys_puts_loop
+
+sys_gets:
+    ; R1 = buf, R2 = max_len
+    MOV R4, R1                  ; R4 = write ptr
+    LDI R5, 0                   ; R5 = count
+sys_gets_poll:
+    LDI R3, 0xF008              ; MMIO_UART_STATUS
+    LD R3, [R3]
+    CMPI R3, 0
+    JEQ sys_gets_poll
+
+    LDI R3, 0xF004              ; MMIO_UART_RX
+    LD R3, [R3]
+
+    ; Check Enter ('\n' = 10 or '\r' = 13)
+    CMPI R3, 10
+    JEQ sys_gets_enter
+    CMPI R3, 13
+    JEQ sys_gets_enter
+
+    ; Check Backspace (127 or 8)
+    CMPI R3, 127
+    JEQ sys_gets_bs
+    CMPI R3, 8
+    JEQ sys_gets_bs
+
+    ; Ignore if buffer full
+    CMP R5, R2
+    JGE_SKIP:                   ; if R5 >= R2, ignore
+    JLT sys_gets_store
+    JMP sys_gets_poll
+
+sys_gets_store:
+    STB [R4], R3
+    ADDI R4, R4, 1
+    ADDI R5, R5, 1
+    ; Echo char
+    LDI R3, 0xF000
+    LDB R0, [R4 - 1]
+    ST [R3], R0
+    JMP sys_gets_poll
+
+sys_gets_bs:
+    CMPI R5, 0
+    JEQ sys_gets_poll
+    ADDI R4, R4, -1
+    ADDI R5, R5, -1
+    ; Echo "\b \b"
+    LDI R3, 0xF000
+    LDI R0, 8
+    ST [R3], R0
+    LDI R0, ' '
+    ST [R3], R0
+    LDI R0, 8
+    ST [R3], R0
+    JMP sys_gets_poll
+
+sys_gets_enter:
+    LDI R0, 0
+    STB [R4], R0                ; Null-terminate
+    LDI R3, 0xF000
+    LDI R0, '\n'
+    ST [R3], R0
+    MOV R0, R5                  ; Return length in R0
+    JMP sys_done
+
+sys_ticks:
+    LDI R4, 0xF00C              ; MMIO_TIMER_TICK
+    LD R0, [R4]
+    JMP sys_done
+
+sys_halt:
+    LDI R4, 0xF010              ; MMIO_SYS_HALT
+    LDI R5, 1
+    ST [R4], R5
+    JMP sys_done
+
+sys_done:
+    POP R5
+    POP R4
+    IRET
+
+; ============================================================================
+; Kernel Utility Functions
+; ============================================================================
+
+; strcmp(R1 = s1, R2 = s2) -> R0 = 0 if equal, 1 if different
+strcmp:
+    PUSH R3
+    PUSH R4
+strcmp_loop:
+    LDB R3, [R1]
+    LDB R4, [R2]
+    CMP R3, R4
+    JNE strcmp_neq
+    CMPI R3, 0
+    JEQ strcmp_eq
+    ADDI R1, R1, 1
+    ADDI R2, R2, 1
+    JMP strcmp_loop
+strcmp_eq:
+    LDI R0, 0
+    POP R4
+    POP R3
+    RET
+strcmp_neq:
+    LDI R0, 1
+    POP R4
+    POP R3
+    RET
+
+; strncmp(R1 = s1, R2 = s2, R3 = n) -> R0 = 0 if equal, 1 if different
+strncmp:
+    PUSH R4
+    PUSH R5
+strncmp_loop:
+    CMPI R3, 0
+    JEQ strncmp_eq
+    LDB R4, [R1]
+    LDB R5, [R2]
+    CMP R4, R5
+    JNE strncmp_neq
+    CMPI R4, 0
+    JEQ strncmp_eq
+    ADDI R1, R1, 1
+    ADDI R2, R2, 1
+    ADDI R3, R3, -1
+    JMP strncmp_loop
+strncmp_eq:
+    LDI R0, 0
+    POP R5
+    POP R4
+    RET
+strncmp_neq:
+    LDI R0, 1
+    POP R5
+    POP R4
+    RET
+
+; print_uint(R1 = unsigned 32-bit int)
+print_uint:
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    PUSH R6
+
+    CMPI R1, 0
+    JNE pu_nonzero
+    LDI R0, 0
+    LDI R1, '0'
+    SYSCALL
+    JMP pu_done
+
+pu_nonzero:
+    LDI R2, pow10_table         ; Pointer to powers of 10
+    LDI R3, 0                   ; Started flag (suppress leading zeros)
+pu_outer:
+    LD R4, [R2]                 ; R4 = current power of 10
+    CMPI R4, 0
+    JEQ pu_done
+
+    LDI R5, 0                   ; R5 = digit
+pu_div_loop:
+    CMP R1, R4
+    JLT pu_div_done
+    SUB R1, R1, R4
+    ADDI R5, R5, 1
+    JMP pu_div_loop
+
+pu_div_done:
+    CMPI R5, 0
+    JNE pu_emit
+    CMPI R3, 0
+    JEQ pu_next                 ; Skip leading zero
+
+pu_emit:
+    LDI R3, 1                   ; Started = 1
+    PUSH R1
+    LDI R0, 0
+    ADDI R1, R5, '0'
+    SYSCALL
+    POP R1
+
+pu_next:
+    ADDI R2, R2, 4
+    JMP pu_outer
+
+pu_done:
+    POP R6
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    RET
+
+; ============================================================================
+; Kernel Data Section
+; ============================================================================
+.org 0x3000
+pow10_table:
+    .word 1000000000
+    .word 100000000
+    .word 10000000
+    .word 1000000
+    .word 100000
+    .word 10000
+    .word 1000
+    .word 100
+    .word 10
+    .word 1
+    .word 0
+
+msg_banner:
+    .asciz "========================================\n  SPES-OS v0.1 (SPES-32 Architecture)\n  Type 'help' for available commands.\n========================================\n"
+msg_prompt:
+    .asciz "spes> "
+msg_help:
+    .asciz "Available commands:\n  help        - Show this help message\n  info        - Show system & CPU info\n  ticks       - Show VM tick counter\n  bg          - Show background task counter\n  echo <text> - Print text\n  clear       - Clear screen\n  halt        - Shutdown OS\n"
+msg_info:
+    .asciz "OS:     SPES-OS v0.1\nCPU:    SPES-32 (16x32-bit regs, fixed 32-bit ISA)\nMemory: 64 KB (Kernel @ 0x1000, MMIO @ 0xF000)\n"
+msg_ticks_lbl:
+    .asciz "VM Ticks: "
+msg_bg_lbl:
+    .asciz "BG Task Counter: "
+msg_clear:
+    .asciz "\x1b[2J\x1b[H"
+msg_halt:
+    .asciz "System halting. Goodbye!\n"
+msg_unknown:
+    .asciz "Unknown command. Type 'help'.\n"
+
+cmd_help:
+    .asciz "help"
+cmd_info:
+    .asciz "info"
+cmd_ticks:
+    .asciz "ticks"
+cmd_bg:
+    .asciz "bg"
+cmd_clear:
+    .asciz "clear"
+cmd_halt:
+    .asciz "halt"
+cmd_echo:
+    .asciz "echo "
+
+.org 0x4000
+cmd_buf:
+    .space 64
+current_task:
+    .word 0
+task_sp:
+    .word 0
+    .word 0
+bg_counter:
+    .word 0

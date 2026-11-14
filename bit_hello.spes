@@ -1,0 +1,83 @@
+; ============================================================================
+; bit_hello.spes - "Hello, World!" via 0/1 Sequence Interaction
+; Runs on unchanged vm.c.
+; No string-printing loop: each character is produced by interacting a base
+; 0/1 sequence with a 0/1 mask (XOR), then executing the resulting 0/1
+; sequence directly on the CPU.
+; ============================================================================
+
+.org 0x0000
+    .word 0x0000
+
+.org 0x1000
+_start:
+    LDI SP, 0xEFFC
+
+    ; Load base 0/1 sequences
+    LDI R6, seq_base
+    LD R7, [R6]                 ; R7 = base 0/1 sequence (LDI R1, 0)
+
+    LDI R6, seq_uart
+    LD R8, [R6]                 ; R8 = LDI R4, 0xF000
+
+    LDI R6, seq_store
+    LD R9, [R6]                 ; R9 = ST [R4], R1
+
+    ; Place uart & store 0/1 sequences into exec_slot
+    LDI R10, exec_slot
+    ST [R10], R8                ; slot[0] = LDI R4, 0xF000
+    ST [R10 + 8], R9            ; slot[2] = ST [R4], R1
+
+    LDI R11, bit_masks          ; Pointer to 0/1 masks
+
+next_bit_seq:
+    LD R12, [R11]               ; Load next 0/1 mask
+    CMPI R12, 0
+    JEQ done
+
+    ; 0/1 sequence interaction: R0 = R7 XOR R12
+    XOR R0, R7, R12
+
+    ; Place resulting 0/1 sequence into slot[1] and execute directly on CPU
+    ST [R10 + 4], R0
+    CALL exec_slot
+
+    ADDI R11, R11, 4
+    JMP next_bit_seq
+
+done:
+    LDI R4, 0xF010
+    LDI R5, 1
+    ST [R4], R5
+    HLT
+
+exec_slot:
+    NOP                         ; slot[0]: LDI R4, 0xF000
+    NOP                         ; slot[1]: (R7 XOR mask) -> LDI R1, <char>
+    NOP                         ; slot[2]: ST [R4], R1
+    RET
+
+.org 0x3000
+seq_base:
+    .word 0x0C400000            ; 00001100010000000000000000000000
+seq_uart:
+    .word 0x0D00F000            ; 00001101000000001111000000000000
+seq_store:
+    .word 0x44500000            ; 01000100010100000000000000000000
+
+bit_masks:
+    .word 0x48                  ; 'H' (01001000)
+    .word 0x65                  ; 'e' (01100101)
+    .word 0x6C                  ; 'l' (01101100)
+    .word 0x6C                  ; 'l' (01101100)
+    .word 0x6F                  ; 'o' (01101111)
+    .word 0x2C                  ; ',' (00101100)
+    .word 0x20                  ; ' ' (00100000)
+    .word 0x57                  ; 'W' (01010111)
+    .word 0x6F                  ; 'o' (01101111)
+    .word 0x72                  ; 'r' (01110010)
+    .word 0x6C                  ; 'l' (01101100)
+    .word 0x64                  ; 'd' (01100100)
+    .word 0x21                  ; '!' (00100001)
+    .word 0x0A                  ; '\n'(00001010)
+    .word 0
