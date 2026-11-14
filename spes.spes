@@ -51,6 +51,10 @@ seed_ok:
     ST [R1], R0
     LDI R1, wave_stage
     ST [R1], R0
+    LDI R1, exact_rep_cnt
+    ST [R1], R0
+    LDI R1, victim_chg
+    ST [R1], R0
 
     CALL init_field
     CALL measure_entropy
@@ -72,7 +76,7 @@ field_loop:
     JMP field_loop
 
 ; ============================================================================
-; init_field: 100% uniform random 0/1 bits (1024 words) + energy[0..255] = 100
+; init_field: 100% uniform random 0/1 bits (1024 words) + conserved energy 25600
 ; ============================================================================
 init_field:
     LDI R6, 0
@@ -88,7 +92,7 @@ if_w_loop:
     JNE if_w_loop
 
     LDI R6, 0
-    LDI R5, 100
+    LDI R5, 80                  ; 256 * 80 = 20480
 if_e_loop:
     LDI R2, 4
     MUL R3, R6, R2
@@ -98,10 +102,14 @@ if_e_loop:
     ADDI R6, R6, 1
     CMPI R6, 256
     JNE if_e_loop
+
+    LDI R4, free_energy
+    LDI R5, 5120                ; 20480 + 5120 = 25600 total conserved
+    ST [R4], R5
     RET
 
 ; ============================================================================
-; ingest_external_bits: Read UART byte; 'q'=quit, 's'=snapshot, 'm'=2D map
+; ingest_external_bits: 'q'=quit, 's'=snap, 'm'=map, 'x'=extinct, 'n'=noise
 ; ============================================================================
 ingest_external_bits:
     LDI R4, 0xF008
@@ -117,8 +125,14 @@ ingest_external_bits:
     JEQ ieb_snap
     CMPI R3, 'm'
     JEQ ieb_map
+    CMPI R3, 'x'
+    JEQ ieb_extinct
+    CMPI R3, 'n'
+    JEQ ieb_noise
 
+    PUSH R3
     CALL find_min_energy_slot   ; R0 = slot 0..255
+    POP R3
     LDI R2, 16
     MUL R1, R0, R2
     LDI R4, field_mem
@@ -129,12 +143,9 @@ ingest_external_bits:
     OR R5, R5, R3
     ST [R4], R5
 
-    LDI R2, 4
-    MUL R1, R0, R2
-    LDI R4, energy_map
-    ADD R4, R4, R1
-    LDI R5, 100
-    ST [R4], R5
+    MOV R1, R0
+    LDI R2, 40
+    CALL grant_from_free
 ieb_done:
     RET
 
@@ -147,6 +158,74 @@ ieb_snap:
 ieb_map:
     CALL measure_entropy
     CALL print_grid_map
+    RET
+
+; M30: Wipe all cells matching dominant signature with random 0/1 bits
+ieb_extinct:
+    CALL measure_entropy
+    LDI R4, dom_sig
+    LD R7, [R4]
+    LDI R6, 0
+iex_loop:
+    LDI R2, 4
+    MUL R3, R6, R2
+    LDI R4, slot_sig
+    ADD R4, R4, R3
+    LD R0, [R4]
+    CMP R0, R7
+    JNE iex_next
+
+    LDI R2, 16
+    MUL R3, R6, R2
+    LDI R8, field_mem
+    ADD R8, R8, R3
+    LDI R9, 0
+iex_w:
+    CALL next_rand
+    ADD R4, R8, R9
+    ST [R4], R0
+    ADDI R9, R9, 4
+    CMPI R9, 16
+    JNE iex_w
+
+    MOV R1, R6
+    LDI R2, 60
+    CALL drain_to_free
+iex_next:
+    ADDI R6, R6, 1
+    CMPI R6, 256
+    JNE iex_loop
+
+    LDI R4, wave_stage
+    LDI R0, 0
+    ST [R4], R0
+    LDI R1, msg_extinct
+    CALL puts
+    RET
+
+; M49: Inject 64 random 1-bit noise flips across random grid cells
+ieb_noise:
+    LDI R6, 0
+ino_loop:
+    CALL next_rand
+    LDI R1, 4095
+    AND R2, R0, R1              ; byte 0..4095
+    LDI R4, field_mem
+    ADD R2, R4, R2
+    LDB R5, [R2]
+    LDI R3, 12
+    SHR R3, R0, R3
+    LDI R1, 7
+    AND R3, R3, R1
+    LDI R4, 1
+    SHL R4, R4, R3
+    XOR R5, R5, R4
+    STB [R2], R5
+    ADDI R6, R6, 1
+    CMPI R6, 64
+    JNE ino_loop
+    LDI R1, msg_noise
+    CALL puts
     RET
 
 ; ============================================================================
@@ -166,19 +245,18 @@ ingest_peer_bits:
     ADDI R5, R5, 1
     ST [R4], R5
 
+    PUSH R7
     CALL find_min_energy_slot
+    POP R7
     LDI R2, 16
     MUL R1, R0, R2
     LDI R4, field_mem
     ADD R4, R4, R1
     ST [R4], R7
 
-    LDI R2, 4
-    MUL R1, R0, R2
-    LDI R4, energy_map
-    ADD R4, R4, R1
-    LDI R5, 120
-    ST [R4], R5
+    MOV R1, R0
+    LDI R2, 40
+    CALL grant_from_free
 ipb_done:
     RET
 
@@ -271,7 +349,38 @@ sp_e:
 sp_pack:
     LDI R2, 4
     SHL R8, R8, R2
-    OR R0, R8, R7
+    OR R0, R8, R7               ; R0 = j
+
+    ; M31: Zero-energy cell gating & role swap
+    LDI R2, 4
+    MUL R3, R6, R2
+    LDI R4, energy_map
+    ADD R4, R4, R3
+    LD R5, [R4]                 ; E(i)
+
+    MUL R3, R0, R2
+    LDI R4, energy_map
+    ADD R4, R4, R3
+    LD R7, [R4]                 ; E(j)
+
+    CMPI R5, 0
+    JGT sp_store
+    CMPI R7, 0
+    JGT sp_swap
+    ; Both depleted: thermal drip from free_energy keeps soup alive (M40)
+    MOV R1, R6
+    LDI R2, 20
+    PUSH R0
+    CALL grant_from_free
+    POP R0
+    JMP sp_store
+sp_swap:
+    MOV R1, R6
+    MOV R6, R0
+    MOV R0, R1
+sp_store:
+    LDI R4, src_i
+    ST [R4], R6
     LDI R4, src_j
     ST [R4], R0
     RET
@@ -333,11 +442,12 @@ car_load:
     STB [R2], R5
 
 car_run:
-    ; R6 = PC (0..31), R7 = H0 (0..31), R8 = H1 (0..31), R9 = steps (0..160)
+    ; R6 = PC, R7 = H0, R8 = H1, R9 = steps (0..160), R13 = weighted energy cost (M32)
     LDI R6, 0
     LDI R7, 0
     LDI R8, 16
     LDI R9, 0
+    LDI R13, 0
     LDI R10, tape_buf
     LDI R11, 31                 ; tape wrap mask
     LDI R12, 1                  ; status = 1 (clean), 0 = fault
@@ -353,6 +463,7 @@ ts_chk_steps:
 
 ts_fetch:
     ADDI R9, R9, 1
+    ADDI R13, R13, 1            ; base cost +1 (pointer/NOP)
     ADD R1, R10, R6
     LDB R2, [R1]
     LDI R1, 15
@@ -401,6 +512,7 @@ op_h1_inc:
     JMP tape_next
 
 op_val_inc:
+    ADDI R13, R13, 1            ; M32: data write cost (+1)
     ADD R1, R10, R7
     LDB R3, [R1]
     ADDI R3, R3, 1
@@ -410,6 +522,7 @@ op_val_inc:
     JMP tape_next
 
 op_val_dec:
+    ADDI R13, R13, 1            ; M32: data write cost (+1)
     ADD R1, R10, R7
     LDB R3, [R1]
     ADDI R3, R3, -1
@@ -419,6 +532,7 @@ op_val_dec:
     JMP tape_next
 
 op_cpy_01:
+    ADDI R13, R13, 2            ; M32: inter-cell copy cost (+2)
     ADD R1, R10, R7
     LDB R3, [R1]
     ADD R1, R10, R8
@@ -426,6 +540,7 @@ op_cpy_01:
     JMP tape_next
 
 op_cpy_10:
+    ADDI R13, R13, 2            ; M32: inter-cell copy cost (+2)
     ADD R1, R10, R8
     LDB R3, [R1]
     ADD R1, R10, R7
@@ -433,6 +548,7 @@ op_cpy_10:
     JMP tape_next
 
 op_jz:
+    ADDI R13, R13, 1            ; M32: branch cost (+1)
     ADD R1, R10, R7
     LDB R3, [R1]
     CMPI R3, 0
@@ -469,6 +585,7 @@ jz_pop:
     JMP tape_next
 
 op_jnz:
+    ADDI R13, R13, 1            ; M32: branch cost (+1)
     ADD R1, R10, R7
     LDB R3, [R1]
     CMPI R3, 0
@@ -506,6 +623,8 @@ jnz_fail:
 tape_done:
     LDI R4, used_cycles
     ST [R4], R9
+    LDI R4, used_ecost
+    ST [R4], R13
     LDI R4, epoch_cycles
     LD R1, [R4]
     ADD R1, R1, R9
@@ -513,6 +632,9 @@ tape_done:
 
     LDI R4, last_status
     ST [R4], R12
+    LDI R4, victim_chg
+    LDI R0, 0
+    ST [R4], R0
 
     CMPI R12, 0
     JEQ td_fault
@@ -523,6 +645,7 @@ tape_done:
     ST [R4], R1
 
     ; Write back [tape[0..15] -> field[i], tape[16..31] -> field[j]]
+    ; Track victim_chg (M35) and exact 16B self-copy (M24)
     LDI R4, src_i
     LD R1, [R4]
     LDI R2, 16
@@ -537,6 +660,8 @@ tape_done:
 
     LDI R10, tape_buf
     LDI R0, 0
+    LDI R11, 0                  ; changed flag
+    LDI R12, 1                  ; exact_rep flag (tape[0..15] == tape[16..31])
 td_wb:
     ADD R4, R10, R0
     LD R5, [R4]
@@ -545,12 +670,30 @@ td_wb:
 
     ADD R4, R10, R0
     LD R6, [R4 + 16]
+    CMP R5, R6
+    JEQ td_eq
+    LDI R12, 0
+td_eq:
     ADD R4, R9, R0
+    LD R7, [R4]
+    CMP R6, R7
+    JEQ td_nochg
+    LDI R11, 1
     ST [R4], R6
-
+td_nochg:
     ADDI R0, R0, 4
     CMPI R0, 16
     JNE td_wb
+
+    LDI R4, victim_chg
+    ST [R4], R11
+    CMPI R12, 1
+    JNE td_done
+    LDI R4, exact_rep_cnt
+    LD R1, [R4]
+    ADDI R1, R1, 1
+    ST [R4], R1
+td_done:
     RET
 
 td_fault:
@@ -561,47 +704,181 @@ td_fault:
     RET
 
 ; ============================================================================
-; update_energy
+; Conserved Energy Helpers (M31/M34/M35/M37): preserve sum(E) + free_energy
 ; ============================================================================
-update_energy:
-    LDI R4, used_cycles
-    LD R6, [R4]
-    LDI R4, last_status
-    LD R7, [R4]
-    LDI R2, 2
-    SHR R6, R6, R2              ; cost = used_cycles / 4 (0..40)
-    CMPI R7, 0
-    JNE ue_ok
-    ADDI R6, R6, 20             ; extra fault penalty
-ue_ok:
-    LDI R4, src_i
-    LD R1, [R4]
-    CALL update_slot_energy
-    LDI R4, src_j
-    LD R1, [R4]
-    CALL update_slot_energy
+; grant_from_free(R1 = slot, R2 = desired)
+grant_from_free:
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    PUSH R6
+    LDI R4, free_energy
+    LD R5, [R4]
+    CMPI R5, 1
+    JLT gff_done
+
+    MOV R6, R2                  ; grant = desired
+    CMP R6, R5
+    JLT gff_c1
+    MOV R6, R5                  ; cap by free_energy
+gff_c1:
+    LDI R3, 4
+    MUL R3, R1, R3
+    LDI R4, energy_map
+    ADD R4, R4, R3
+    LD R3, [R4]                 ; cur = energy_map[slot]
+    LDI R0, 200
+    SUB R0, R0, R3              ; headroom = 200 - cur
+    CMPI R0, 1
+    JLT gff_done
+    CMP R6, R0
+    JLT gff_apply
+    MOV R6, R0
+gff_apply:
+    ADD R3, R3, R6
+    ST [R4], R3
+    SUB R5, R5, R6
+    LDI R4, free_energy
+    ST [R4], R5
+gff_done:
+    POP R6
+    POP R5
+    POP R4
+    POP R3
     RET
 
-update_slot_energy:
-    LDI R2, 4
-    MUL R1, R1, R2
-    LDI R3, energy_map
-    ADD R3, R3, R1
-    LD R4, [R3]
-    SUB R4, R4, R6
+; drain_to_free(R1 = slot, R2 = amount)
+drain_to_free:
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    LDI R3, 4
+    MUL R3, R1, R3
+    LDI R4, energy_map
+    ADD R4, R4, R3
+    LD R3, [R4]                 ; cur
+    CMPI R3, 1
+    JLT dtf_done
+    MOV R5, R2
+    CMP R5, R3
+    JLT dtf_apply
+    MOV R5, R3
+dtf_apply:
+    SUB R3, R3, R5
+    ST [R4], R3
+    LDI R4, free_energy
+    LD R3, [R4]
+    ADD R3, R3, R5
+    ST [R4], R3
+dtf_done:
+    POP R5
+    POP R4
+    POP R3
+    RET
+
+; steal_energy(R1 = dst, R2 = src, R3 = amount)
+steal_energy:
+    PUSH R4
+    PUSH R5
+    PUSH R6
+    PUSH R7
+    LDI R4, 4
+    MUL R5, R2, R4
+    LDI R6, energy_map
+    ADD R5, R6, R5
+    LD R7, [R5]                 ; E_src
     CMPI R7, 1
-    JNE use_clamp
-    ADDI R4, R4, 45             ; survival reward (+5 net at 160 cyc)
-use_clamp:
-    CMPI R4, 0
-    JGT use_hi
-    LDI R4, 0
-use_hi:
-    CMPI R4, 200
-    JLT use_st
-    LDI R4, 200
-use_st:
-    ST [R3], R4
+    JLT se_done
+
+    MOV R0, R3
+    CMP R0, R7
+    JLT se_c1
+    MOV R0, R7                  ; steal = min(amount, E_src)
+se_c1:
+    MUL R4, R1, R4
+    ADD R4, R6, R4
+    LD R6, [R4]                 ; E_dst
+    PUSH R5
+    LDI R5, 200
+    SUB R5, R5, R6              ; headroom
+    CMPI R5, 1
+    JLT se_pop_done
+    CMP R0, R5
+    JLT se_apply
+    MOV R0, R5
+se_apply:
+    POP R5
+    SUB R7, R7, R0
+    ST [R5], R7
+    ADD R6, R6, R0
+    ST [R4], R6
+    JMP se_done
+se_pop_done:
+    POP R5
+se_done:
+    POP R7
+    POP R6
+    POP R5
+    POP R4
+    RET
+
+; ============================================================================
+; update_energy (M32/M33/M34/M35/M37/M38/M40): Strict conserved cycle
+; ============================================================================
+update_energy:
+    ; M34: Background radiation decay (-1 from random cell -> free_energy)
+    CALL next_rand
+    LDI R1, 255
+    AND R1, R0, R1
+    LDI R2, 1
+    CALL drain_to_free
+
+    ; M32 + M33: Metabolic burn from weighted instruction cost + fault penalty
+    LDI R4, used_ecost
+    LD R6, [R4]
+    LDI R2, 5
+    SHR R6, R6, R2
+    ADDI R6, R6, 1              ; burn = (ecost >> 5) + 1 (1..14)
+
+    LDI R4, last_status
+    LD R7, [R4]
+    CMPI R7, 0
+    JNE ue_no_flt
+    ADDI R6, R6, 15             ; M33: fault tax
+ue_no_flt:
+    LDI R4, src_i
+    LD R1, [R4]
+    MOV R2, R6
+    CALL drain_to_free
+
+    LDI R4, src_j
+    LD R1, [R4]
+    LDI R3, 1
+    SHR R2, R6, R3
+    CALL drain_to_free
+
+    CMPI R7, 1
+    JNE ue_done
+
+    ; M35: Energy plunder if src_i overwrote src_j
+    LDI R4, victim_chg
+    LD R0, [R4]
+    CMPI R0, 1
+    JNE ue_grant
+    LDI R4, src_i
+    LD R1, [R4]
+    LDI R4, src_j
+    LD R2, [R4]
+    LDI R3, 10
+    CALL steal_energy
+
+ue_grant:
+    ; M37/M40: Draw survival energy from conserved free_energy pool
+    LDI R4, src_i
+    LD R1, [R4]
+    LDI R2, 14
+    CALL grant_from_free
+ue_done:
     RET
 
 ; ============================================================================
@@ -931,6 +1208,12 @@ report_status:
     LD R1, [R4]
     CALL print_uint
 
+    LDI R1, msg_rep
+    CALL puts
+    LDI R4, exact_rep_cnt
+    LD R1, [R4]
+    CALL print_uint
+
     LDI R1, msg_cyc
     CALL puts
     LDI R4, epoch_cycles
@@ -940,6 +1223,26 @@ report_status:
     CALL print_uint
     LDI R0, 0
     ST [R4], R0
+
+    ; Compute TotE = free_energy + sum(energy_map[0..255]) (M37)
+    LDI R4, free_energy
+    LD R1, [R4]
+    LDI R6, 0
+rs_e_sum:
+    LDI R2, 4
+    MUL R3, R6, R2
+    LDI R4, energy_map
+    ADD R4, R4, R3
+    LD R0, [R4]
+    ADD R1, R1, R0
+    ADDI R6, R6, 1
+    CMPI R6, 256
+    JNE rs_e_sum
+    PUSH R1
+    LDI R1, msg_tote
+    CALL puts
+    POP R1
+    CALL print_uint
 
     LDI R1, msg_ones
     CALL puts
@@ -1202,8 +1505,12 @@ msg_surv:
     .asciz " | Surv: "
 msg_flt:
     .asciz " | Flt: "
+msg_rep:
+    .asciz " | Rep: "
 msg_cyc:
     .asciz " | Cyc: "
+msg_tote:
+    .asciz " | TotE: "
 msg_ones:
     .asciz " | Ones: "
 msg_uniq:
@@ -1218,6 +1525,10 @@ msg_seq:
     .asciz "/256 | Seq: "
 msg_map_hdr:
     .asciz "--- 16x16 Wavefront (#=Dom, +=HiE, .=Act, _=LowE) ---\n"
+msg_extinct:
+    .asciz "[EXTINCTION] Dominant species wiped!\n"
+msg_noise:
+    .asciz "[NOISE] 64-bit impulse injected!\n"
 msg_halt:
     .asciz "SPES halted.\n"
 msg_fault:
@@ -1233,7 +1544,11 @@ flt_rb_cnt:   .word 0
 peer_rx_cnt:  .word 0
 last_status:  .word 0
 used_cycles:  .word 0
+used_ecost:   .word 0
 epoch_cycles: .word 0
+free_energy:  .word 0
+exact_rep_cnt: .word 0
+victim_chg:   .word 0
 src_i:        .word 0
 src_j:        .word 0
 dom_count:    .word 0
