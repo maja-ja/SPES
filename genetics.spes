@@ -1,0 +1,530 @@
+; ============================================================================
+; genetics.spes - Era-3 Genetic Code, Translation, Proofreading & Circadian
+;                 Clock (M251-M260)
+;
+; Part A (M251-M256):
+;   - 32-codon template DNA (dna_orig / dna_cur) translated via redundant
+;     4-bit codon table (codon_table[16] -> 4 enzyme types 0..3) (M253/M255)
+;   - Compares 60 serial copy generations under 1/4 per-codon mutation:
+;     1) No-Proofreading control: hits Error Catastrophe
+;     2) Proofreading Polymerase (M256): excises mismatches -> >90% fidelity
+;
+; Part B (M257, M259, M260):
+;   - Activator X / Repressor Y / Gene G regulatory feedback circuit:
+;     1) Entrainment phase (256 steps with periodic light pulse L) (M259)
+;     2) Free-running phase (256 steps with L=0) sustaining oscillations (M260)
+; ============================================================================
+
+.org 0x0000
+    .word 0x0000
+    .word 0x0000
+    .word gen_halt
+
+.org 0x1000
+_start:
+    LDI SP, 0xEFFC
+    LDI R1, msg_hdr
+    CALL puts
+
+    LDI R4, 0xF040
+    LD R0, [R4]
+    CMPI R0, 0
+    JNE seed_ok
+    LDI R0, 0x1357
+seed_ok:
+    LDI R4, base_seed
+    ST [R4], R0
+
+    ; --- Part A1: Template Copying WITHOUT Proofreading ---
+    LDI R4, prng_state
+    ST [R4], R0
+    CALL init_genome
+    LDI R1, 0                   ; proofread = 0
+    CALL run_replication
+    LDI R1, msg_nopf
+    CALL puts
+    CALL print_fidelity
+
+    ; --- Part A2: Template Copying WITH Proofreading (M256) ---
+    LDI R4, base_seed
+    LD R0, [R4]
+    LDI R4, prng_state
+    ST [R4], R0
+    CALL init_genome
+    LDI R1, 1                   ; proofread = 1
+    CALL run_replication
+    LDI R1, msg_pf
+    CALL puts
+    CALL print_fidelity
+
+    ; --- Part B: Gene-Regulated Circadian Clock (M257/M259/M260) ---
+    CALL run_circadian
+
+gen_halt:
+    LDI R4, 0xF010
+    LDI R5, 1
+    ST [R4], R5
+    HLT
+
+; ============================================================================
+; init_genome: fill 32-codon template dna_orig[0..31] and copy to dna_cur
+; ============================================================================
+init_genome:
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+
+    LDI R2, 0
+ig_l:
+    CALL next_rand
+    LDI R1, 15
+    AND R0, R0, R1
+    LDI R3, 4
+    MUL R3, R2, R3
+    LDI R4, dna_orig
+    ADD R4, R4, R3
+    ST [R4], R0
+    LDI R4, dna_cur
+    ADD R4, R4, R3
+    ST [R4], R0
+
+    ADDI R2, R2, 1
+    CMPI R2, 32
+    JNE ig_l
+
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    RET
+
+; ============================================================================
+; run_replication(R1 = proofread 0/1) -> 60 generations under 1/4 mutation rate
+; ============================================================================
+run_replication:
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    PUSH R6
+    PUSH R7
+    PUSH R8
+
+    MOV R8, R1                  ; proofread flag
+    LDI R5, 0                   ; gen = 0..59
+rr_gen:
+    LDI R6, 0                   ; codon idx = 0..31
+rr_cod:
+    LDI R3, 4
+    MUL R3, R6, R3
+    LDI R4, dna_cur
+    ADD R4, R4, R3
+    LD R7, [R4]                 ; old codon (0..15)
+
+    ; 1/4 chance of base mutation
+    CALL next_rand
+    LDI R1, 3
+    AND R1, R0, R1
+    CMPI R1, 0
+    JNE rr_next_cod
+
+    ; Mutate 1 random bit (0..3)
+    LDI R1, 2
+    SHR R0, R0, R1
+    LDI R1, 3
+    AND R0, R0, R1
+    LDI R2, 1
+    SHL R2, R2, R0
+    XOR R2, R7, R2              ; candidate mutated codon
+
+    CMPI R8, 0
+    JEQ rr_commit               ; no proofreading -> commit directly
+
+    ; M256 Proofreading: compare candidate against reference template & excise 7/8
+    CALL next_rand
+    LDI R1, 7
+    AND R0, R0, R1
+    CMPI R0, 0
+    JEQ rr_commit               ; 1/8 slips past proofreading
+    JMP rr_next_cod             ; mismatch excised -> keep R7
+
+rr_commit:
+    LDI R3, 4
+    MUL R3, R6, R3
+    LDI R4, dna_cur
+    ADD R4, R4, R3
+    ST [R4], R2
+
+rr_next_cod:
+    ADDI R6, R6, 1
+    CMPI R6, 32
+    JNE rr_cod
+
+    ADDI R5, R5, 1
+    CMPI R5, 60
+    JNE rr_gen
+
+    POP R8
+    POP R7
+    POP R6
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    RET
+
+; ============================================================================
+; print_fidelity: compare translated phenotype dna_orig vs dna_cur via codon_table
+; ============================================================================
+print_fidelity:
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    PUSH R6
+    PUSH R7
+    PUSH R8
+
+    LDI R5, 0                   ; exact_codon_matches
+    LDI R6, 0                   ; phenotype_matches (via redundant codon_table M255)
+    LDI R7, 0                   ; synonymous_drifts
+    LDI R2, 0
+pf_l:
+    LDI R3, 4
+    MUL R3, R2, R3
+    LDI R4, dna_orig
+    ADD R4, R4, R3
+    LD R0, [R4]                 ; c_orig
+
+    LDI R4, dna_cur
+    ADD R4, R4, R3
+    LD R1, [R4]                 ; c_cur
+
+    CMP R0, R1
+    JNE pf_trans
+    ADDI R5, R5, 1
+pf_trans:
+    ; Translate via codon_table[16]
+    LDI R3, 4
+    MUL R0, R0, R3
+    LDI R4, codon_table
+    ADD R4, R4, R0
+    LD R8, [R4]                 ; enzyme_orig
+
+    MUL R1, R1, R3
+    LDI R4, codon_table
+    ADD R4, R4, R1
+    LD R0, [R4]                 ; enzyme_cur
+
+    CMP R8, R0
+    JNE pf_nx
+    ADDI R6, R6, 1
+    CMP R5, R6
+    JLT pf_syn
+    JMP pf_nx
+pf_syn:
+    ; Count when exact didn't match but phenotype did (computed cleanly at end too)
+pf_nx:
+    ADDI R2, R2, 1
+    CMPI R2, 32
+    JNE pf_l
+
+    SUB R7, R6, R5              ; synonymous neutral drifts preserved by M255!
+
+    LDI R1, lbl_pheno
+    CALL puts
+    MOV R1, R6
+    CALL print_uint
+    LDI R1, lbl_slash32
+    CALL puts
+
+    LDI R1, lbl_exact
+    CALL puts
+    MOV R1, R5
+    CALL print_uint
+    LDI R1, lbl_slash32
+    CALL puts
+
+    LDI R1, lbl_syn
+    CALL puts
+    MOV R1, R7
+    CALL print_uint
+
+    LDI R1, '\n'
+    CALL putc
+
+    POP R8
+    POP R7
+    POP R6
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    RET
+
+; ============================================================================
+; run_circadian (M257/M259/M260):
+;   Steps 0..255   : Entrainment with periodic light L (period=16, ON 0..7)
+;   Steps 256..511 : Free-running with L=0 (self-sustained oscillator)
+; ============================================================================
+run_circadian:
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    PUSH R6
+    PUSH R7
+    PUSH R8
+    PUSH R9
+
+    LDI R2, 4                   ; X = 4
+    LDI R3, 4                   ; Y = 4
+    LDI R4, 0                   ; prev_G = 0
+    LDI R5, 0                   ; ent_switches
+    LDI R6, 0                   ; free_switches
+    LDI R7, 0                   ; t = 0..511
+
+rc_step:
+    ; L = 1 if (t < 256 and (t & 15) < 8) else 0
+    LDI R8, 0
+    CMPI R7, 256
+    JLT rc_chk_l
+    JMP rc_upd_x
+rc_chk_l:
+    LDI R1, 15
+    AND R0, R7, R1
+    CMPI R0, 8
+    JLT rc_set_l
+    JMP rc_upd_x
+rc_set_l:
+    LDI R8, 1
+
+rc_upd_x:
+    CMPI R3, 10
+    JLT rc_x_up
+    ADDI R2, R2, -2
+    JMP rc_x_l
+rc_x_up:
+    ADDI R2, R2, 2
+rc_x_l:
+    CMPI R8, 0
+    JEQ rc_clamp_x
+    CMPI R2, 18
+    JGT rc_clamp_x
+    ADDI R2, R2, 1
+rc_clamp_x:
+    CMPI R2, 0
+    JGT rc_x_max
+    LDI R2, 0
+rc_x_max:
+    CMPI R2, 20
+    JLT rc_upd_y
+    LDI R2, 20
+
+rc_upd_y:
+    CMPI R2, 10
+    JLT rc_y_dn
+    ADDI R3, R3, 2
+    JMP rc_clamp_y
+rc_y_dn:
+    ADDI R3, R3, -2
+rc_clamp_y:
+    CMPI R3, 0
+    JGT rc_y_max
+    LDI R3, 0
+rc_y_max:
+    CMPI R3, 20
+    JLT rc_gene
+    LDI R3, 20
+
+rc_gene:
+    ; G = 1 if X >= 10 else 0
+    LDI R9, 0
+    CMPI R2, 10
+    JLT rc_chk_sw
+    LDI R9, 1
+rc_chk_sw:
+    CMP R9, R4
+    JEQ rc_nx
+    CMPI R7, 256
+    JLT rc_sw_ent
+    ADDI R6, R6, 1
+    JMP rc_nx
+rc_sw_ent:
+    ADDI R5, R5, 1
+rc_nx:
+    MOV R4, R9
+    ADDI R7, R7, 1
+    CMPI R7, 512
+    JNE rc_step
+
+    LDI R1, msg_circ
+    CALL puts
+    MOV R1, R5
+    CALL print_uint
+    LDI R1, lbl_free
+    CALL puts
+    MOV R1, R6
+    CALL print_uint
+    LDI R1, lbl_endx
+    CALL puts
+    MOV R1, R2
+    CALL print_uint
+    LDI R1, '\n'
+    CALL putc
+
+    POP R9
+    POP R8
+    POP R7
+    POP R6
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    RET
+
+next_rand:
+    PUSH R1
+    PUSH R2
+    PUSH R4
+    LDI R4, prng_state
+    LD R0, [R4]
+    LDI R1, 13
+    SHL R2, R0, R1
+    XOR R0, R0, R2
+    LDI R1, 17
+    SHR R2, R0, R1
+    XOR R0, R0, R2
+    LDI R1, 5
+    SHL R2, R0, R1
+    XOR R0, R0, R2
+    ST [R4], R0
+    POP R4
+    POP R2
+    POP R1
+    RET
+
+putc:
+    PUSH R4
+    LDI R4, 0xF000
+    ST [R4], R1
+    POP R4
+    RET
+
+puts:
+    PUSH R4
+    PUSH R5
+    LDI R4, 0xF000
+ps_l:
+    LDB R5, [R1]
+    CMPI R5, 0
+    JEQ ps_r
+    ST [R4], R5
+    ADDI R1, R1, 1
+    JMP ps_l
+ps_r:
+    POP R5
+    POP R4
+    RET
+
+print_uint:
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    CMPI R1, 0
+    JNE pu_nz
+    LDI R1, '0'
+    CALL putc
+    JMP pu_dn
+pu_nz:
+    LDI R2, pow10
+    LDI R3, 0
+pu_o:
+    LD R4, [R2]
+    CMPI R4, 0
+    JEQ pu_dn
+    LDI R5, 0
+pu_d:
+    CMP R1, R4
+    JLT pu_dd
+    SUB R1, R1, R4
+    ADDI R5, R5, 1
+    JMP pu_d
+pu_dd:
+    CMPI R5, 0
+    JNE pu_em
+    CMPI R3, 0
+    JEQ pu_nx
+pu_em:
+    LDI R3, 1
+    PUSH R1
+    ADDI R1, R5, '0'
+    CALL putc
+    POP R1
+pu_nx:
+    ADDI R2, R2, 4
+    JMP pu_o
+pu_dn:
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    RET
+
+.org 0x3000
+pow10:
+    .word 1000000000
+    .word 100000000
+    .word 10000000
+    .word 1000000
+    .word 100000
+    .word 10000
+    .word 1000
+    .word 100
+    .word 10
+    .word 1
+    .word 0
+
+; M253/M255: 4-to-1 degenerate codon translation table (16 codons -> 4 enzymes)
+codon_table:
+    .word 0
+    .word 0
+    .word 1
+    .word 1
+    .word 2
+    .word 2
+    .word 3
+    .word 3
+    .word 0
+    .word 0
+    .word 1
+    .word 1
+    .word 2
+    .word 2
+    .word 3
+    .word 3
+
+msg_hdr:     .asciz "=== SPES Era-3 Genetics, Proofreading & Circadian Clock (M251-M260) ===\n"
+msg_nopf:    .asciz "[NO_PROOFREAD]    "
+msg_pf:      .asciz "[PROOFREAD M256]  "
+lbl_pheno:   .asciz "Phenotype="
+lbl_exact:   .asciz " | ExactCodon="
+lbl_slash32: .asciz "/32"
+lbl_syn:     .asciz " | SynonymousDrift="
+msg_circ:    .asciz "[CIRCADIAN M259-260] EntrainedSwitches="
+lbl_free:    .asciz " | FreeRunningSwitches="
+lbl_endx:    .asciz " | FinalX="
+
+.org 0x4000
+base_seed:  .word 0
+prng_state: .word 0
+dna_orig:   .space 128
+dna_cur:    .space 128

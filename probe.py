@@ -16,6 +16,7 @@ record is stored in a live Causal Capability Map and JSONL trace log.
 """
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -352,12 +353,48 @@ class SandboxedShellTerminal:
             except subprocess.TimeoutExpired:
                 return b"", "VM_ERR: execution timeout", 124
 
+    def _run_s32_py(self, raw_code):
+        """S32: Sandboxed Python snippet execution with strict AST safety guard."""
+        code = "\n".join(ln.strip() for ln in raw_code.split("~") if ln.strip())
+        if not code or len(code) > 600:
+            return b"", "PY_ERR: snippet empty or >600 chars", 2
+        try:
+            tree = ast.parse(code, mode="exec")
+        except SyntaxError as e:
+            return b"", f"PY_SYNTAX_ERR: {e.msg} (line {e.lineno})", 2
+        banned_calls = {"open", "eval", "exec", "__import__", "compile", "input", "getattr", "setattr", "globals", "locals"}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                return b"", "PY_GUARD: imports blocked in sandbox", 126
+            if isinstance(node, ast.Name) and node.id.startswith("__"):
+                return b"", f"PY_GUARD: dunder blocked ({node.id})", 126
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in banned_calls:
+                return b"", f"PY_GUARD: call blocked ({node.func.id})", 126
+        try:
+            p = subprocess.run(
+                [sys.executable, "-I", "-c", code],
+                stdin=subprocess.DEVNULL,
+                cwd=self.jail_dir,
+                capture_output=True,
+                timeout=0.6,
+            )
+            out = (p.stdout + p.stderr)[:1024].decode(errors="replace").strip()
+            if p.returncode != 0:
+                lines = out.splitlines()
+                err_tail = lines[-1] if lines else "runtime error"
+                return b"", f"PY_ERR: {err_tail[:400]}", p.returncode
+            return p.stdout[:1024], (out or "<PY_SILENT_OK>"), 0
+        except subprocess.TimeoutExpired:
+            return b"", "PY_ERR: timeout", 124
+
     def _run_stage(self, argv, stdin_bytes=b""):
         bin_name = argv[0]
         if bin_name in ("jail_emit", "jail_reset"):
             return self._run_jail_producer(argv)
         if bin_name == "spes_asm":
             return self._run_s32_asm(" ".join(argv[1:]))
+        if bin_name == "spes_py":
+            return self._run_s32_py(" ".join(argv[1:]))
         if bin_name not in self.binaries:
             return None, f"Blocked/unknown binary: {bin_name}", 127
         # Block path traversal or outside-jail paths
@@ -390,10 +427,14 @@ class SandboxedShellTerminal:
         final_out = ""
         final_rc = 0
         for idx, st in enumerate(stages):
-            try:
-                argv = shlex.split(st)
-            except ValueError:
-                argv = st.split()
+            if st.startswith(("spes_py ", "spes_asm ")):
+                head, rest = st.split(" ", 1)
+                argv = [head, rest]
+            else:
+                try:
+                    argv = shlex.split(st)
+                except ValueError:
+                    argv = st.split()
             if not argv:
                 return {"output": "<EMPTY_CMD>", "exit_code": 2, "exited": False, "latency_ms": 0.0}
             raw_stdout, text_out, rc = self._run_stage(argv, stdin_bytes=cur_stdin)
@@ -479,6 +520,11 @@ class RuleEvolutionBrain(BrainAdapter):
 
     name = "rule_evolution"
 
+    def __init__(self):
+        self.macros = {}
+        self.pending_py_fix = None
+        self._next_fix_pair = None
+
     def _curiosity_probes(self, engine, target, count):
         """S4/S8: Boundary, reverse-pipe, and cross-target curiosity probes when bored."""
         probes = []
@@ -549,6 +595,7 @@ class RuleEvolutionBrain(BrainAdapter):
         mode_tag = "normal"
         role_a = "Agent A (Wild Explorer)"
         role_b = "Agent B (Strict Verifier)"
+        meta_extra = ""
 
         if curiosity_mode:
             engine.curiosity_triggers += 1
@@ -566,25 +613,60 @@ class RuleEvolutionBrain(BrainAdapter):
             else:
                 planned.extend(self._curiosity_probes(engine, engine.target_mode, chord_size))
         elif engine.shell_term and (rid % 5 == 0):
-            # S32 Self-Coding SPES-32 Assembly Probe (valid & negative mutation)
+            # S32 Self-Coding: alternate SPES-32 Assembly (even*5) and Python + Auto-Repair (odd*5)
             mode_tag = "s32_self_coding"
             role_a = "Agent A (Self-Coder)"
             role_b = "Agent B (Compiler/VM Judge)"
-            ch_code = engine.rng.choice(range(75, 91))
-            val_a = engine.rng.randint(1, 9)
-            val_b = engine.rng.randint(1, 9)
-            good_asm = (
-                f"spes_asm .org 0x1000 ~ LDI R1, {val_a} ~ LDI R2, {val_b} ~ "
-                f"ADD R3, R1, R2 ~ ADDI R3, R3, {ch_code - 10} ~ LDI R4, 0xF000 ~ "
-                f"ST [R4], R3 ~ LDI R4, 0xF010 ~ LDI R5, 1 ~ ST [R4], R5 ~ HLT"
-            )
-            bad_asm = f"spes_asm .org 0x1000 ~ LDI R99, {val_a} ~ HLT"
+            if rid % 10 == 5:
+                n_lim = engine.rng.randint(4, 12)
+                if self.pending_py_fix:
+                    repaired, orig_err = self.pending_py_fix
+                    self.pending_py_fix = None
+                    good_py = f"spes_py {repaired}"
+                    strat_a = "s32_py_auto_repair"
+                    meta_extra = f"依上次報錯 ({orig_err}) 自動修復腳本"
+                else:
+                    good_py = f"spes_py xs = [i*i for i in range(1, {n_lim})] ~ print('sum_sq=', sum(xs), 'len=', len(xs))"
+                    strat_a = "s32_py_emit"
+                    meta_extra = ""
+                bad_choice = engine.rng.choice([
+                    ("spes_py x = 10 // 0 ~ print(x)", "x = 10 // 1 ~ print('fixed_div=', x)"),
+                    ("spes_py print(sum([1, 'two']))", "print('fixed_sum=', sum([1, 2]))"),
+                ])
+                bad_py, fix_code = bad_choice
+                self._next_fix_pair = (bad_py, fix_code)
+                planned = [
+                    ("shell", good_py, strat_a),
+                    ("shell", bad_py, "s32_py_neg_probe"),
+                ]
+                if engine.os_term and chord_size >= 3:
+                    planned.append(("os", "echo py_sync", "s32_cross_check"))
+            else:
+                ch_code = engine.rng.choice(range(75, 91))
+                val_a = engine.rng.randint(1, 9)
+                val_b = engine.rng.randint(1, 9)
+                good_asm = (
+                    f"spes_asm .org 0x1000 ~ LDI R1, {val_a} ~ LDI R2, {val_b} ~ "
+                    f"ADD R3, R1, R2 ~ ADDI R3, R3, {ch_code - 10} ~ LDI R4, 0xF000 ~ "
+                    f"ST [R4], R3 ~ LDI R4, 0xF010 ~ LDI R5, 1 ~ ST [R4], R5 ~ HLT"
+                )
+                bad_asm = f"spes_asm .org 0x1000 ~ LDI R99, {val_a} ~ HLT"
+                planned = [
+                    ("shell", good_asm, "s32_asm_emit"),
+                    ("shell", bad_asm, "s32_asm_neg_probe"),
+                ]
+                if engine.os_term and chord_size >= 3:
+                    planned.append(("os", "ticks", "s32_cross_check"))
+        elif engine.os_term and engine.shell_term and (rid % 7 == 0):
+            # S6 Cross-target functional translation (OS <-> Shell equivalence)
+            mode_tag = "s6_cross_translate"
+            role_a = "Agent A (Cross-Env Translator)"
+            role_b = "Agent B (Equivalence Checker)"
             planned = [
-                ("shell", good_asm, "s32_asm_emit"),
-                ("shell", bad_asm, "s32_asm_neg_probe"),
+                ("os", "echo xlat_token", "s6_os_echo"),
+                ("shell", "spes_py print('xlat_token')", "s6_py_echo"),
+                ("shell", "date +%s", "s6_shell_clock"),
             ]
-            if engine.os_term and chord_size >= 3:
-                planned.append(("os", "ticks", "s32_cross_check"))
         elif engine.shell_term and (rid % 4 == 2):
             # S12 Producer-Observer concurrent file chord
             mode_tag = "s12_producer_observer"
@@ -609,6 +691,7 @@ class RuleEvolutionBrain(BrainAdapter):
             "boredom_streak": engine.boredom_streak,
             "role_a": role_a,
             "role_b": role_b,
+            "extra": meta_extra,
         }
         return planned, meta
 
@@ -621,7 +704,26 @@ class RuleEvolutionBrain(BrainAdapter):
         elif meta["mode"] == "s12_producer_observer":
             prefix = "[S12 生產者-觀察者併發和弦: 即時改寫沙盒檔案並同步觀測狀態差] "
         elif meta["mode"] == "s32_self_coding":
-            prefix = "[S32 沙盒自我寫碼: 自動組譯 SPES-32 組合語言並於 VM 驗證對錯] "
+            prefix = f"[S32 沙盒自我寫碼: 自動組譯/執行並驗證對錯 {meta.get('extra', '')}] "
+        elif meta["mode"] == "s6_cross_translate":
+            prefix = "[S6 跨環境互譯對話: 比對 OS 與 Shell 等價功能映射] "
+
+        # Queue S32 Python auto-repair when a runtime error is observed
+        for r in records:
+            if r["cmd"].startswith("spes_py ") and "PY_ERR:" in r["output"] and self._next_fix_pair:
+                bad_py, fix_code = self._next_fix_pair
+                if r["cmd"] == bad_py:
+                    self.pending_py_fix = (fix_code, r["output"][:40])
+
+        # S5 Macro Compression: register high-reward chords as compact @M<k> macros
+        macro_note = ""
+        if total_reward >= 55 and len(self.macros) < 8:
+            sig = " ‖ ".join(f"{r['target']}:{r['cmd']}" for r in records if r["reward"] > 0)
+            if sig and sig not in self.macros.values():
+                m_key = f"@M{len(self.macros) + 1}"
+                self.macros[m_key] = sig
+                macro_note = f" [S5 巨集壓縮 {m_key}={sig[:48]}]"
+
         hyp = (
             f"{prefix}已知 OS 指令 {len(known_os)} 個、Shell 工具 {len(known_sh)} 個。"
             f"本輪併發 {len(planned)} 條試探："
@@ -634,7 +736,7 @@ class RuleEvolutionBrain(BrainAdapter):
             preview = r["output"].splitlines()[0][:45] if r["output"] else "<empty>"
             notes.append(f"[{r['target']}] `{r['cmd']}` → {tag}(rc={r['exit_code']}){extra}: {preview}")
         verdict = (
-            f"併發完成（{wall_ms}ms, 協同獎勵+{synergy}, 總分+{total_reward}）："
+            f"併發完成（{wall_ms}ms, 協同獎勵+{synergy}, 總分+{total_reward}{macro_note}）："
             + "；".join(notes)
         )
         return hyp, verdict
@@ -915,7 +1017,7 @@ class SpesProbeEngine:
                         if cand not in self.shell_tried:
                             self.shell_queue.append(cand)
             if res["exit_code"] == 0 and out:
-                if cmd not in self.shell_good_cmds and "|" not in cmd and "--help" not in cmd and not cmd.startswith("jail_"):
+                if cmd not in self.shell_good_cmds and "|" not in cmd and "--help" not in cmd and not cmd.startswith(("jail_", "spes_")):
                     self.shell_good_cmds.append(cmd)
                 entry = self.capabilities["shell"].setdefault(
                     base_bin, {"flags": [], "working": [], "pipelines": [], "sample": ""}
@@ -1450,6 +1552,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--brain", choices=("rule", "llm"), default="rule", help="S26 BrainAdapter backend")
     parser.add_argument("--spes-entropy", action="store_true", help="S29 Seed/perturb RNG from SPES VM entropy")
+    parser.add_argument("--trace", default="/tmp/spes_probe_trace.jsonl", help="Trace JSONL output path")
     parser.add_argument("--swarm", action="store_true", help="Run Dual-Agent dialogue + concurrent chords")
     parser.add_argument("--export", action="store_true", help="Export SFT, DPO, and Self-QA JSONL datasets")
     parser.add_argument("--web", action="store_true", help="Run interactive web UI")
@@ -1460,6 +1563,7 @@ def main():
     engine = SpesProbeEngine(
         target=args.target,
         seed=args.seed,
+        trace_path=args.trace,
         brain=brain,
         spes_entropy=args.spes_entropy,
     )
@@ -1486,6 +1590,9 @@ def main():
         print("\n=== Discovered Capability Summary ===")
         print(f"Brain={snap['brain']} | Entropy={snap['entropy_kind']}({snap['entropy_hex'] or 'seed'})")
         print(f"Curiosity triggers={snap['curiosity_triggers']} | S12 cross-process synergies={snap['s12_synergy_count']}")
+        macros = getattr(brain, "macros", {})
+        if macros:
+            print(f"S5 Macros compressed ({len(macros)}): {macros}")
         print(f"OS discovered tokens: {snap['os_discovered_tokens']} (respawns={snap['os_respawns']})")
         print(f"OS verified capabilities: {sorted(snap['capabilities']['os'].keys())}")
         print(f"Shell binaries inventoried: {snap['shell_inventory_count']}")
