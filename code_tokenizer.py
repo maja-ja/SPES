@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """
-Code-Only Lossless Tokenizer for From-Scratch SPES Code-LM.
+Asymmetric Bilingual-Input / Code-Only-Output Tokenizer for SPES Code-LM.
 
-Vocabulary consists strictly of:
-  - 4 control tokens (<PAD>, <BOS>, <EOS>, <SEP>)
-  - Code protocol tags (# OBS:, # CMD:, # TRY:, # ERR:, # FIX:, # OUT:, # RC:)
-  - Python & POSIX Shell keywords/operators/filenames
-  - Printable ASCII characters + newline/tab (100% lossless round-trip on code)
-
-No human prose vocabulary exists in this tokenizer.
+- Input side: 100% lossless UTF-8 support (handles Chinese, English, symbols)
+  using compact high-byte tokens (<B_80>..<B_FF>, +128 vocab entries).
+- Output side: `output_allowed_mask` strictly permits ONLY ASCII code tokens,
+  Python/Shell idioms, <EOS>, and <SEP> — mathematically preventing the model
+  from generating any human-language prose characters.
 """
 
 SPECIAL_TOKENS = ["<PAD>", "<BOS>", "<EOS>", "<SEP>"]
 
+INPUT_ONLY_MARKERS = ["# ASK: "]
+
 CODE_TOKENS = [
-    "# OBS: ",
+    "# CODE:\n",
     "# CMD: ",
+    "# OBS: ",
     "# TRY:\n",
     "# ERR: ",
     "# FIX:\n",
@@ -90,7 +91,7 @@ CODE_TOKENS = [
 
 class CodeOnlyTokenizer:
     def __init__(self):
-        self.id_to_tok = list(SPECIAL_TOKENS) + list(CODE_TOKENS)
+        self.id_to_tok = list(SPECIAL_TOKENS) + list(INPUT_ONLY_MARKERS) + list(CODE_TOKENS)
         existing = set(self.id_to_tok)
         for code_pt in [9, 10] + list(range(32, 127)):
             ch = chr(code_pt)
@@ -98,39 +99,50 @@ class CodeOnlyTokenizer:
                 self.id_to_tok.append(ch)
                 existing.add(ch)
 
+        # UTF-8 high-byte tokens (0x80..0xFF) for lossless Chinese/multilingual input
+        self.byte_tok_start = len(self.id_to_tok)
+        for b in range(0x80, 0x100):
+            self.id_to_tok.append(f"<B_{b:02X}>")
+
         self.tok_to_id = {t: i for i, t in enumerate(self.id_to_tok)}
         self.pad_id = self.tok_to_id["<PAD>"]
         self.bos_id = self.tok_to_id["<BOS>"]
         self.eos_id = self.tok_to_id["<EOS>"]
         self.sep_id = self.tok_to_id["<SEP>"]
 
-        # Sort multi-char tokens by descending length for greedy longest-match
-        self._multi = sorted(CODE_TOKENS, key=len, reverse=True)
+        self._multi = sorted(INPUT_ONLY_MARKERS + CODE_TOKENS, key=len, reverse=True)
+
+        # Strict Code-Only output mask: forbids <PAD>, <BOS>, # ASK:, and UTF-8 high bytes
+        self.output_allowed = [True] * len(self.id_to_tok)
+        for idx in (self.pad_id, self.bos_id, self.tok_to_id["# ASK: "]):
+            self.output_allowed[idx] = False
+        for idx in range(self.byte_tok_start, len(self.id_to_tok)):
+            self.output_allowed[idx] = False
 
     @property
     def vocab_size(self):
         return len(self.id_to_tok)
 
-    def sanitize_ascii(self, text):
-        """Strip any non-ASCII human prose characters; keep pure code ASCII."""
-        return "".join(ch for ch in text if ch in ("\n", "\t") or 32 <= ord(ch) <= 126)
-
     def encode(self, text, add_bos=False, add_eos=False):
-        clean = self.sanitize_ascii(text)
         ids = [self.bos_id] if add_bos else []
         i = 0
-        n = len(clean)
+        n = len(text)
         while i < n:
+            ch = text[i]
+            if ord(ch) > 127:
+                for b in ch.encode("utf-8"):
+                    ids.append(self.byte_tok_start + (b - 0x80))
+                i += 1
+                continue
             matched = None
             for tok in self._multi:
-                if clean.startswith(tok, i):
+                if text.startswith(tok, i):
                     matched = tok
                     break
             if matched is not None:
                 ids.append(self.tok_to_id[matched])
                 i += len(matched)
             else:
-                ch = clean[i]
                 if ch in self.tok_to_id:
                     ids.append(self.tok_to_id[ch])
                 i += 1
@@ -140,20 +152,33 @@ class CodeOnlyTokenizer:
 
     def decode(self, ids, skip_special=True):
         out = []
+        byte_buf = bytearray()
+
+        def flush_bytes():
+            if byte_buf:
+                out.append(byte_buf.decode("utf-8", errors="replace"))
+                byte_buf.clear()
+
         for idx in ids:
             if idx < 0 or idx >= len(self.id_to_tok):
                 continue
+            if idx >= self.byte_tok_start:
+                byte_buf.append(0x80 + (idx - self.byte_tok_start))
+                continue
+            flush_bytes()
             tok = self.id_to_tok[idx]
             if skip_special and tok in SPECIAL_TOKENS:
                 continue
             out.append(tok)
+        flush_bytes()
         return "".join(out)
 
 
 if __name__ == "__main__":
     tok = CodeOnlyTokenizer()
-    sample = "# OBS: task=sum_sq n=5\n# TRY:\nxs = [i * i for i in range(1, 6)]\nprint(sum(xs))\n# OUT: 55\n# RC: 0\n"
+    sample = "# ASK: 幫我算 1 到 5 的平方和\n# CODE:\nxs = [i * i for i in range(1, 6)]\nprint(sum(xs))\n"
     enc = tok.encode(sample, add_bos=True, add_eos=True)
     dec = tok.decode(enc)
     assert dec == sample, f"Roundtrip mismatch: {dec!r} != {sample!r}"
-    print(f"vocab_size={tok.vocab_size}, chars={len(sample)} -> tokens={len(enc)} (roundtrip OK)")
+    allowed_cnt = sum(1 for x in tok.output_allowed if x)
+    print(f"vocab_size={tok.vocab_size}, code_output_tokens={allowed_cnt}, zh+code roundtrip OK ({len(enc)} tokens)")
