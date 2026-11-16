@@ -1,0 +1,675 @@
+; ============================================================================
+; chem.spes - Era-3 Artificial Chemistry & Autocatalytic Network (M201-M209, M229)
+;
+; Species IDs in 64-slot reaction vessel (0x4100..0x41FF):
+;   0 = EMPTY
+;   1 = FOOD_A   (M205 food set)
+;   2 = FOOD_B   (M205 food set)
+;   3 = PROD_D   (product of A + B -> D)
+;   4 = CAT_C    (catalyst C: accelerates A+B->D without consumption, M201/M202)
+;   5 = WASTE_W  (metabolic waste byproduct, M207)
+;   6 = SCAV_S   (decomposer: W + S -> A + S + ATP, M208/M209)
+;   7 = PROD_E   (autocatalytic intermediate: D+A->E, E+B->CAT_C+A, M203)
+;
+; Runs two 4096-collision regimes back-to-back with identical food supply:
+;   1. Baseline (M229): no catalysts, no scavengers -> low D, high Waste clog
+;   2. Catalytic + Autocatalytic + Scavenger (M201-M209): high D, cycle E->C, low Waste
+; ============================================================================
+
+.org 0x0000
+    .word 0x0000
+    .word 0x0000
+    .word chem_halt
+
+.org 0x1000
+_start:
+    LDI SP, 0xEFFC
+    LDI R1, msg_hdr
+    CALL puts
+
+    ; Seed PRNG from MMIO_SEED (0xF040)
+    LDI R4, 0xF040
+    LD R0, [R4]
+    CMPI R0, 0
+    JNE seed_ok
+    LDI R0, 0x2468
+seed_ok:
+    LDI R1, base_seed
+    ST [R1], R0
+    LDI R1, prng_state
+    ST [R1], R0
+
+    ; --- Run 1: Baseline (M229, mode = 0) ---
+    LDI R1, 0
+    CALL init_vessel
+    LDI R1, 0
+    CALL run_chemistry
+    LDI R1, msg_base
+    CALL puts
+    CALL print_chem_stats
+
+    ; --- Run 2: Catalytic + Autocatalytic + Scavenger (M201-M209, mode = 1) ---
+    LDI R4, base_seed
+    LD R0, [R4]
+    LDI R4, prng_state
+    ST [R4], R0                 ; Restore exact same seed for fair controlled comparison
+    LDI R1, 1
+    CALL init_vessel
+    LDI R1, 1
+    CALL run_chemistry
+    LDI R1, msg_cat
+    CALL puts
+    CALL print_chem_stats
+
+chem_halt:
+    LDI R4, 0xF010
+    LDI R5, 1
+    ST [R4], R5
+    HLT
+
+; ============================================================================
+; init_vessel(R1 = mode: 0=baseline, 1=seeded with CAT_C & SCAV_S)
+; ============================================================================
+init_vessel:
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+
+    MOV R5, R1                  ; save mode
+    LDI R2, 0                   ; i = 0..63
+iv_loop:
+    LDI R3, 4
+    MUL R3, R2, R3
+    LDI R4, vessel
+    ADD R4, R4, R3
+    ; Alternating initial food A (1), B (2), EMPTY (0)
+    LDI R1, 3
+    AND R0, R2, R1
+    CMPI R0, 0
+    JEQ iv_a
+    CMPI R0, 1
+    JEQ iv_b
+    LDI R0, 0
+    JMP iv_st
+iv_a:
+    LDI R0, 1
+    JMP iv_st
+iv_b:
+    LDI R0, 2
+iv_st:
+    ST [R4], R0
+    ADDI R2, R2, 1
+    CMPI R2, 64
+    JNE iv_loop
+
+    ; Reset metrics
+    LDI R0, 0
+    LDI R4, d_total
+    ST [R4], R0
+    LDI R4, d_cat
+    ST [R4], R0
+    LDI R4, d_spont
+    ST [R4], R0
+    LDI R4, w_recycled
+    ST [R4], R0
+    LDI R4, e_synth
+    ST [R4], R0
+    LDI R4, c_synth
+    ST [R4], R0
+    LDI R4, atp_pool
+    LDI R0, 100
+    ST [R4], R0
+
+    CMPI R5, 1
+    JNE iv_done
+
+    ; Seed 3 CAT_C (4) and 3 SCAV_S (6) in mode 1
+    LDI R4, vessel
+    LDI R0, 4
+    ST [R4 + 8], R0             ; slot 2
+    ST [R4 + 88], R0            ; slot 22
+    ST [R4 + 168], R0           ; slot 42
+    LDI R0, 6
+    ST [R4 + 44], R0            ; slot 11
+    ST [R4 + 124], R0           ; slot 31
+    ST [R4 + 204], R0           ; slot 51
+
+iv_done:
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    RET
+
+; ============================================================================
+; run_chemistry(R1 = mode) -> simulates 4096 collisions + M205 food drip
+; ============================================================================
+run_chemistry:
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    PUSH R6
+    PUSH R7
+    PUSH R8
+    PUSH R9
+    PUSH R10
+
+    MOV R10, R1                 ; R10 = mode (0 or 1)
+    LDI R9, 0                   ; step = 0..4095
+
+rc_loop:
+    ; M205: Periodic Food Set injection every 4 steps into random slot if empty/waste? only if empty!
+    LDI R1, 3
+    AND R0, R9, R1
+    CMPI R0, 0
+    JNE rc_collide
+
+    CALL next_rand
+    LDI R1, 63
+    AND R2, R0, R1              ; slot = 0..63
+    LDI R3, 4
+    MUL R3, R2, R3
+    LDI R4, vessel
+    ADD R4, R4, R3
+    LD R5, [R4]
+    CMPI R5, 0
+    JNE rc_collide
+    CALL next_rand
+    LDI R1, 1
+    AND R0, R0, R1
+    ADDI R0, R0, 1              ; 1 (FOOD_A) or 2 (FOOD_B)
+    ST [R4], R0
+
+rc_collide:
+    ; Pick slot i (R5) and slot j (R6)
+    CALL next_rand
+    LDI R1, 63
+    AND R5, R0, R1
+    LDI R2, 8
+    SHR R6, R0, R2
+    AND R6, R6, R1
+    CMP R5, R6
+    JNE rc_diff
+    ADDI R6, R6, 1
+    AND R6, R6, R1
+rc_diff:
+    LDI R3, 4
+    MUL R7, R5, R3
+    LDI R4, vessel
+    ADD R7, R4, R7              ; R7 = &vessel[i]
+    LD R2, [R7]                 ; sp_i
+
+    MUL R8, R6, R3
+    ADD R8, R4, R8              ; R8 = &vessel[j]
+    LD R3, [R8]                 ; sp_j
+
+    ; Check Scavenger (M208/M209): SCAV_S(6) + WASTE_W(5) -> SCAV_S(6) + FOOD_A(1) + 2 ATP
+    CMPI R2, 6
+    JNE chk_scav_rev
+    CMPI R3, 5
+    JEQ do_scav_j
+chk_scav_rev:
+    CMPI R3, 6
+    JNE chk_ab
+    CMPI R2, 5
+    JEQ do_scav_i
+    JMP chk_ab
+
+do_scav_j:
+    LDI R0, 1
+    ST [R8], R0
+    JMP scav_credit
+do_scav_i:
+    LDI R0, 1
+    ST [R7], R0
+scav_credit:
+    LDI R4, w_recycled
+    LD R0, [R4]
+    ADDI R0, R0, 1
+    ST [R4], R0
+    LDI R4, atp_pool
+    LD R0, [R4]
+    ADDI R0, R0, 2
+    ST [R4], R0
+    JMP rc_next
+
+chk_ab:
+    ; Check A(1) + B(2) or B(2) + A(1) -> PROD_D(3) + EMPTY(0)
+    CMPI R2, 1
+    JNE chk_ba
+    CMPI R3, 2
+    JEQ ab_match
+chk_ba:
+    CMPI R2, 2
+    JNE chk_de
+    CMPI R3, 1
+    JNE chk_de
+
+ab_match:
+    ; Check if catalyst CAT_C (4) is near i or j (neighbors i-1..i+1 or j-1..j+1) in mode 1
+    LDI R1, 0                   ; has_cat = 0
+    CMPI R10, 0
+    JEQ ab_uncat
+    MOV R1, R5
+    CALL has_nearby_cat
+    CMPI R0, 1
+    JEQ ab_cat_hit
+    MOV R1, R6
+    CALL has_nearby_cat
+    CMPI R0, 1
+    JEQ ab_cat_hit
+
+ab_uncat:
+    ; Uncatalyzed barrier: only 1/16 succeeds; otherwise 1/4 chance forms WASTE_W (M207)
+    CALL next_rand
+    LDI R1, 15
+    AND R4, R0, R1
+    CMPI R4, 0
+    JEQ ab_spont_hit
+    LDI R1, 3
+    AND R4, R0, R1
+    CMPI R4, 0
+    JNE rc_next
+    LDI R0, 5                   ; WASTE_W
+    ST [R7], R0
+    JMP rc_next
+
+ab_spont_hit:
+    LDI R0, 3                   ; PROD_D
+    ST [R7], R0
+    LDI R0, 0
+    ST [R8], R0
+    LDI R4, d_spont
+    LD R0, [R4]
+    ADDI R0, R0, 1
+    ST [R4], R0
+    LDI R4, d_total
+    LD R0, [R4]
+    ADDI R0, R0, 1
+    ST [R4], R0
+    JMP rc_next
+
+ab_cat_hit:
+    ; M201/M202: Catalyzed A + B -> D + EMPTY (CAT_C untouched!), spends 1 ATP if > 0
+    LDI R0, 3
+    ST [R7], R0
+    LDI R0, 0
+    ST [R8], R0
+    LDI R4, d_cat
+    LD R0, [R4]
+    ADDI R0, R0, 1
+    ST [R4], R0
+    LDI R4, d_total
+    LD R0, [R4]
+    ADDI R0, R0, 1
+    ST [R4], R0
+    LDI R4, atp_pool
+    LD R0, [R4]
+    CMPI R0, 0
+    JEQ rc_next
+    ADDI R0, R0, -1
+    ST [R4], R0
+    JMP rc_next
+
+chk_de:
+    CMPI R10, 0
+    JEQ rc_next
+    ; M203 Autocatalytic cycle step 1: PROD_D(3) + FOOD_A(1) -> PROD_E(7) + WASTE_W(5)
+    CMPI R2, 3
+    JNE chk_eb
+    CMPI R3, 1
+    JNE chk_eb
+    LDI R0, 7
+    ST [R7], R0
+    LDI R0, 5
+    ST [R8], R0
+    LDI R4, e_synth
+    LD R0, [R4]
+    ADDI R0, R0, 1
+    ST [R4], R0
+    JMP rc_next
+
+chk_eb:
+    ; M203 Autocatalytic cycle step 2: PROD_E(7) + FOOD_B(2) -> CAT_C(4) + FOOD_A(1)
+    CMPI R2, 7
+    JNE chk_decay
+    CMPI R3, 2
+    JNE chk_decay
+    LDI R0, 4
+    ST [R7], R0
+    LDI R0, 1
+    ST [R8], R0
+    LDI R4, c_synth
+    LD R0, [R4]
+    ADDI R0, R0, 1
+    ST [R4], R0
+    JMP rc_next
+
+chk_decay:
+    ; Occasional thermal recycling of PROD_D(3) or PROD_E(7) -> WASTE_W(5) (1/64)
+    CMPI R2, 3
+    JEQ may_decay
+    CMPI R2, 7
+    JNE rc_next
+may_decay:
+    CALL next_rand
+    LDI R1, 63
+    AND R0, R0, R1
+    CMPI R0, 0
+    JNE rc_next
+    LDI R0, 5
+    ST [R7], R0
+
+rc_next:
+    ADDI R9, R9, 1
+    CMPI R9, 4096
+    JNE rc_loop
+
+    POP R10
+    POP R9
+    POP R8
+    POP R7
+    POP R6
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    RET
+
+; ============================================================================
+; has_nearby_cat(R1 = slot 0..63) -> R0 = 1 if slot-2..slot+2 contains CAT_C(4)
+; ============================================================================
+has_nearby_cat:
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    LDI R5, -2
+hnc_l:
+    ADD R2, R1, R5
+    LDI R3, 63
+    AND R2, R2, R3
+    LDI R3, 4
+    MUL R2, R2, R3
+    LDI R4, vessel
+    ADD R4, R4, R2
+    LD R0, [R4]
+    CMPI R0, 4
+    JEQ hnc_yes
+    ADDI R5, R5, 1
+    CMPI R5, 3
+    JNE hnc_l
+    LDI R0, 0
+    JMP hnc_done
+hnc_yes:
+    LDI R0, 1
+hnc_done:
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    RET
+
+; ============================================================================
+; print_chem_stats: count species in vessel[0..63] and print summary line
+; ============================================================================
+print_chem_stats:
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    PUSH R6
+    PUSH R7
+    PUSH R8
+
+    LDI R5, 0                   ; food_cnt (1 or 2)
+    LDI R6, 0                   ; waste_cnt (5)
+    LDI R7, 0                   ; cat_cnt (4)
+    LDI R8, 0                   ; e_cnt (7)
+    LDI R2, 0
+pcs_l:
+    LDI R3, 4
+    MUL R3, R2, R3
+    LDI R4, vessel
+    ADD R4, R4, R3
+    LD R0, [R4]
+    CMPI R0, 1
+    JEQ pcs_f
+    CMPI R0, 2
+    JEQ pcs_f
+    CMPI R0, 5
+    JEQ pcs_w
+    CMPI R0, 4
+    JEQ pcs_c
+    CMPI R0, 7
+    JEQ pcs_e
+    JMP pcs_nx
+pcs_f:
+    ADDI R5, R5, 1
+    JMP pcs_nx
+pcs_w:
+    ADDI R6, R6, 1
+    JMP pcs_nx
+pcs_c:
+    ADDI R7, R7, 1
+    JMP pcs_nx
+pcs_e:
+    ADDI R8, R8, 1
+pcs_nx:
+    ADDI R2, R2, 1
+    CMPI R2, 64
+    JNE pcs_l
+
+    LDI R1, lbl_dtot
+    CALL puts
+    LDI R4, d_total
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, lbl_dcat
+    CALL puts
+    LDI R4, d_cat
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, lbl_dsp
+    CALL puts
+    LDI R4, d_spont
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, lbl_cat
+    CALL puts
+    MOV R1, R7
+    CALL print_uint
+
+    LDI R1, lbl_esyn
+    CALL puts
+    LDI R4, e_synth
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, lbl_csyn
+    CALL puts
+    LDI R4, c_synth
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, lbl_wrec
+    CALL puts
+    LDI R4, w_recycled
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, lbl_wrem
+    CALL puts
+    MOV R1, R6
+    CALL print_uint
+
+    LDI R1, lbl_food
+    CALL puts
+    MOV R1, R5
+    CALL print_uint
+
+    LDI R1, lbl_atp
+    CALL puts
+    LDI R4, atp_pool
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, '\n'
+    CALL putc
+
+    POP R8
+    POP R7
+    POP R6
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    RET
+
+; ============================================================================
+; PRNG (safe: preserves all registers except R0)
+; ============================================================================
+next_rand:
+    PUSH R1
+    PUSH R2
+    PUSH R4
+    LDI R4, prng_state
+    LD R0, [R4]
+    LDI R1, 13
+    SHL R2, R0, R1
+    XOR R0, R0, R2
+    LDI R1, 17
+    SHR R2, R0, R1
+    XOR R0, R0, R2
+    LDI R1, 5
+    SHL R2, R0, R1
+    XOR R0, R0, R2
+    ST [R4], R0
+    POP R4
+    POP R2
+    POP R1
+    RET
+
+putc:
+    PUSH R4
+    LDI R4, 0xF000
+    ST [R4], R1
+    POP R4
+    RET
+
+puts:
+    PUSH R4
+    PUSH R5
+    LDI R4, 0xF000
+ps_l:
+    LDB R5, [R1]
+    CMPI R5, 0
+    JEQ ps_r
+    ST [R4], R5
+    ADDI R1, R1, 1
+    JMP ps_l
+ps_r:
+    POP R5
+    POP R4
+    RET
+
+print_uint:
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    CMPI R1, 0
+    JNE pu_nz
+    LDI R1, '0'
+    CALL putc
+    JMP pu_dn
+pu_nz:
+    LDI R2, pow10
+    LDI R3, 0
+pu_o:
+    LD R4, [R2]
+    CMPI R4, 0
+    JEQ pu_dn
+    LDI R5, 0
+pu_d:
+    CMP R1, R4
+    JLT pu_dd
+    SUB R1, R1, R4
+    ADDI R5, R5, 1
+    JMP pu_d
+pu_dd:
+    CMPI R5, 0
+    JNE pu_em
+    CMPI R3, 0
+    JEQ pu_nx
+pu_em:
+    LDI R3, 1
+    PUSH R1
+    ADDI R1, R5, '0'
+    CALL putc
+    POP R1
+pu_nx:
+    ADDI R2, R2, 4
+    JMP pu_o
+pu_dn:
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    RET
+
+.org 0x3000
+pow10:
+    .word 1000000000
+    .word 100000000
+    .word 10000000
+    .word 1000000
+    .word 100000
+    .word 10000
+    .word 1000
+    .word 100
+    .word 10
+    .word 1
+    .word 0
+
+msg_hdr:   .asciz "=== SPES Era-3 Artificial Chemistry (M201-M209, M229) ===\n"
+msg_base:  .asciz "[BASELINE M229]    "
+msg_cat:   .asciz "[CATALYTIC M201+]  "
+lbl_dtot:  .asciz "D_total="
+lbl_dcat:  .asciz " | Cat_D="
+lbl_dsp:   .asciz " | Spont_D="
+lbl_cat:   .asciz " | Cat_C="
+lbl_esyn:  .asciz " | Cycle_E="
+lbl_csyn:  .asciz " | Cycle_C="
+lbl_wrec:  .asciz " | Recycled_W="
+lbl_wrem:  .asciz " | Waste="
+lbl_food:  .asciz " | Food="
+lbl_atp:   .asciz " | ATP="
+
+.org 0x4000
+base_seed:  .word 0
+prng_state: .word 0
+d_total:    .word 0
+d_cat:      .word 0
+d_spont:    .word 0
+w_recycled: .word 0
+e_synth:    .word 0
+c_synth:    .word 0
+atp_pool:   .word 0
+
+.org 0x4100
+vessel:
+    .space 256

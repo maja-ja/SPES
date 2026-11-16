@@ -22,6 +22,7 @@ import os
 import random
 import re
 import select
+import shlex
 import shutil
 import string
 import subprocess
@@ -51,6 +52,44 @@ SAFE_SHELL_BINS = {
     "od", "paste", "printf", "pwd", "rev", "seq", "sort", "sw_vers", "tail",
     "tr", "true", "uname", "uniq", "uptime", "wc", "whoami",
 }
+
+JAIL_FILENAME_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,40}$")
+SPES_ENTROPY_ASM = """\
+.org 0x0000
+    .word 0x0000
+.org 0x1000
+_start:
+    LDI R1, 0xF040
+    LD R2, [R1]
+    LDI R1, 0xF00C
+    LD R3, [R1]
+    XOR R2, R2, R3
+    LDI R4, 0
+    LDI R5, 8
+    LDI R6, 0xF000
+    LDI R9, 13
+    LDI R10, 17
+    LDI R11, 5
+    LDI R12, 0x0F
+ent_loop:
+    SHL R7, R2, R9
+    XOR R2, R2, R7
+    SHR R7, R2, R10
+    XOR R2, R2, R7
+    SHL R7, R2, R11
+    XOR R2, R2, R7
+    AND R8, R2, R12
+    ADDI R8, R8, 65
+    ST [R6], R8
+    ADDI R4, R4, 1
+    CMP R4, R5
+    JLT ent_loop
+    LDI R1, 0xF010
+    LDI R2, 1
+    ST [R1], R2
+    HLT
+"""
+
 
 
 def normalize_template(text):
@@ -216,11 +255,19 @@ class SandboxedShellTerminal:
 
     def __init__(self, jail_dir="/tmp/spes_probe_jail"):
         self.jail_dir = jail_dir
+        self.repo_dir = os.path.dirname(os.path.abspath(__file__))
+        self.asm_path = os.path.join(self.repo_dir, "asm.py")
+        self.vm_path = os.path.join(self.repo_dir, "vm")
+        self.file_lock = threading.Lock()
         os.makedirs(self.jail_dir, exist_ok=True)
         note = os.path.join(self.jail_dir, "probe_sample.txt")
         if not os.path.exists(note):
             with open(note, "w", encoding="utf-8") as f:
                 f.write("alpha 10\nbeta 20\nalpha 10\ngamma 30\n")
+        stream_file = os.path.join(self.jail_dir, "s12_stream.txt")
+        if not os.path.exists(stream_file):
+            with open(stream_file, "w", encoding="utf-8") as f:
+                f.write("seed_0\nseed_1\n")
         self.binaries = self.inventory_binaries()
 
     def inventory_binaries(self):
@@ -241,8 +288,76 @@ class SandboxedShellTerminal:
                 pass
         return found
 
+    def _run_jail_producer(self, argv):
+        """S12 safe sandboxed file producer confined strictly inside jail_dir."""
+        op = argv[0]
+        fname = argv[1] if len(argv) >= 2 else "s12_stream.txt"
+        if not JAIL_FILENAME_RE.match(fname) or "/" in fname or ".." in fname:
+            return b"", f"Blocked jail filename: {fname}", 126
+        target_path = os.path.join(self.jail_dir, fname)
+        with self.file_lock:
+            if op == "jail_reset":
+                with open(target_path, "w", encoding="utf-8") as f:
+                    f.write("seed_0\n")
+                out = f"RESET {fname} lines=1"
+                return (out + "\n").encode("utf-8"), out, 0
+            token = " ".join(argv[2:]) if len(argv) >= 3 else f"pulse_{int(time.time() * 1000) % 100000}"
+            existing = []
+            if os.path.exists(target_path):
+                with open(target_path, "r", encoding="utf-8", errors="replace") as f:
+                    existing = [ln.rstrip("\n") for ln in f.readlines()]
+            existing.append(token[:80])
+            existing = existing[-40:]
+            payload = "\n".join(existing) + "\n"
+            with open(target_path, "w", encoding="utf-8") as f:
+                f.write(payload)
+            out = f"EMITTED {fname} lines={len(existing)} bytes={len(payload)} token={token[:40]}"
+            return (out + "\n").encode("utf-8"), out, 0
+
+    def _run_s32_asm(self, raw_code):
+        """S32: Self-coding SPES-32 assembly probe compiled with asm.py and run on ./vm."""
+        if not (os.path.exists(self.asm_path) and os.path.exists(self.vm_path)):
+            return b"", "ASM_ERR: asm.py or vm not found", 127
+        lines = [ln.strip() for ln in raw_code.split("~") if ln.strip()]
+        if not lines or len(lines) > 24:
+            return b"", "ASM_ERR: snippet empty or >24 lines", 2
+        src_path = os.path.join(self.jail_dir, "s32_gen.spes")
+        bin_path = os.path.join(self.jail_dir, "s32_gen.bin")
+        with self.file_lock:
+            with open(src_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            try:
+                comp = subprocess.run(
+                    [sys.executable, self.asm_path, src_path, bin_path],
+                    cwd=self.jail_dir,
+                    capture_output=True,
+                    timeout=1.5,
+                )
+            except subprocess.TimeoutExpired:
+                return b"", "ASM_ERR: assembler timeout", 124
+            if comp.returncode != 0:
+                err = (comp.stdout + comp.stderr).decode(errors="replace").strip().splitlines()
+                msg = f"ASM_ERR: {err[-1] if err else 'syntax error'}"
+                return b"", msg[:600], 2
+            try:
+                run = subprocess.run(
+                    [self.vm_path, "-s", "0", bin_path],
+                    stdin=subprocess.DEVNULL,
+                    cwd=self.jail_dir,
+                    capture_output=True,
+                    timeout=0.8,
+                )
+                out = (run.stdout + run.stderr)[:1024].decode(errors="replace").strip()
+                return run.stdout[:1024], (out or "<VM_SILENT_HALT>"), run.returncode
+            except subprocess.TimeoutExpired:
+                return b"", "VM_ERR: execution timeout", 124
+
     def _run_stage(self, argv, stdin_bytes=b""):
         bin_name = argv[0]
+        if bin_name in ("jail_emit", "jail_reset"):
+            return self._run_jail_producer(argv)
+        if bin_name == "spes_asm":
+            return self._run_s32_asm(" ".join(argv[1:]))
         if bin_name not in self.binaries:
             return None, f"Blocked/unknown binary: {bin_name}", 127
         # Block path traversal or outside-jail paths
@@ -268,14 +383,17 @@ class SandboxedShellTerminal:
     def execute(self, cmd):
         t0 = time.monotonic()
         stages = [s.strip() for s in cmd.split("|") if s.strip()]
-        if not stages or len(stages) > 2:
+        if not stages or len(stages) > 3:
             return {"output": "<INVALID_PIPE>", "exit_code": 2, "exited": False, "latency_ms": 0.0}
 
         cur_stdin = b""
         final_out = ""
         final_rc = 0
         for idx, st in enumerate(stages):
-            argv = st.split()
+            try:
+                argv = shlex.split(st)
+            except ValueError:
+                argv = st.split()
             if not argv:
                 return {"output": "<EMPTY_CMD>", "exit_code": 2, "exited": False, "latency_ms": 0.0}
             raw_stdout, text_out, rc = self._run_stage(argv, stdin_bytes=cur_stdin)
@@ -293,12 +411,313 @@ class SandboxedShellTerminal:
         }
 
 
+class SpesEntropySource:
+    """S29: Harvests real bit-level jitter entropy from SPES-32 VM (-s 0) when available."""
+
+    def __init__(self, vm_path="./vm", asm_path="asm.py"):
+        self.vm_path = vm_path
+        self.asm_path = asm_path
+        self.ent_src = "/tmp/spes_entropy_probe.spes"
+        self.ent_bin = "/tmp/spes_entropy_probe.bin"
+        self.last_hex = ""
+        self.last_source = "fallback_ns"
+
+    def _ensure_bin(self):
+        if os.path.exists(self.ent_bin):
+            return True
+        if not os.path.exists(self.asm_path):
+            return False
+        try:
+            with open(self.ent_src, "w", encoding="utf-8") as f:
+                f.write(SPES_ENTROPY_ASM)
+            p = subprocess.run(
+                [sys.executable, self.asm_path, self.ent_src, self.ent_bin],
+                capture_output=True,
+                timeout=2.0,
+            )
+            return p.returncode == 0 and os.path.exists(self.ent_bin)
+        except Exception:
+            return False
+
+    def sample(self):
+        raw = b""
+        source = "fallback_ns"
+        if os.path.exists(self.vm_path) and self._ensure_bin():
+            try:
+                p = subprocess.run(
+                    [self.vm_path, "-s", "0", self.ent_bin],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=0.5,
+                )
+                if p.returncode == 0 and p.stdout:
+                    raw = p.stdout
+                    source = "spes_vm_s0"
+            except Exception:
+                pass
+        mixer = hashlib.sha256(raw + f"{time.monotonic_ns()}:{os.getpid()}".encode("utf-8")).digest()
+        seed_val = int.from_bytes(mixer[:8], "little")
+        self.last_hex = mixer[:8].hex()
+        self.last_source = source
+        return seed_val, self.last_hex, source
+
+
+class BrainAdapter:
+    """S26: Pluggable strategy/dialogue brain interface (RuleEvolutionBrain or future LLM)."""
+
+    name = "base"
+
+    def plan_chord(self, engine, chord_size=3):
+        raise NotImplementedError
+
+    def synthesize_dialogue(self, engine, rid, planned, records, wall_ms, synergy, total_reward, meta):
+        raise NotImplementedError
+
+
+class RuleEvolutionBrain(BrainAdapter):
+    """Default rule + curiosity + producer-observer evolutionary brain."""
+
+    name = "rule_evolution"
+
+    def _curiosity_probes(self, engine, target, count):
+        """S4/S8: Boundary, reverse-pipe, and cross-target curiosity probes when bored."""
+        probes = []
+        os_toks = list(engine.os_discovered_tokens)
+        os_caps = sorted(engine.capabilities["os"].keys())
+        sh_bins = sorted(engine.shell_term.binaries.keys()) if engine.shell_term else []
+
+        if target == "os":
+            cands = ["", "   ", "!", "help ?", "ticks 0", "ticks -1", "mem 0", "mem 65535"]
+            for c in os_caps:
+                cands.extend([f"{c} ", f"{c} 0", f"{c} -1", f"{c} 999999"])
+            for b in sh_bins[:6]:
+                cands.append(b)
+            for cand in cands:
+                if cand not in engine.os_tried and len(probes) < count:
+                    probes.append(("os", cand, "curiosity_boundary"))
+            while len(probes) < count:
+                tok = engine.rng.choice(os_toks) if os_toks else "z"
+                cand = f"{tok} _{engine.step_count}_{engine.rng.randint(10, 99)}"
+                probes.append(("os", cand, "curiosity_entropy_mutate"))
+        else:
+            cands = []
+            # Boundary & empty-input probes
+            for c in ('printf "" | wc -c', 'echo "" | rev', "head -n 0 probe_sample.txt", "tail -n 1 probe_sample.txt", "factor 0", "expr 0 + 0"):
+                cands.append((c, "curiosity_boundary"))
+            # Reverse-pipe probes (2-3 stages)
+            for c in (
+                "cat probe_sample.txt | rev | sort",
+                "seq 5 | sort -r | head -n 2",
+                "sort probe_sample.txt | uniq -c | head -n 3",
+                "uname -a | tr a-z A-Z | wc -c",
+                "cat s12_stream.txt | rev | wc -l",
+            ):
+                cands.append((c, "curiosity_reverse_pipe"))
+            # Cross-target curiosity: feed OS tokens into shell pipelines
+            for tok in os_toks[:5]:
+                safe_tok = re.sub(r"[^a-zA-Z0-9_-]", "", tok)
+                if safe_tok:
+                    cands.append((f"printf {safe_tok} | cksum", "curiosity_cross_target"))
+                    cands.append((f"echo {safe_tok} | rev | wc -c", "curiosity_cross_target"))
+            engine.rng.shuffle(cands)
+            for cand, strat in cands:
+                if cand not in engine.shell_tried and len(probes) < count:
+                    probes.append(("shell", cand, strat))
+            while len(probes) < count:
+                b = engine.rng.choice(sh_bins) if sh_bins else "echo"
+                probes.append(("shell", f"{b} --version" if b != "echo" else f"echo cur_{engine.step_count}", "curiosity_fallback"))
+        return probes
+
+    def _producer_observer_chord(self, engine, rid, chord_size):
+        """S12: Concurrent Producer-Observer file chord inside /tmp/spes_probe_jail."""
+        tok = f"r{rid}_s{engine.step_count}_{engine.rng.randint(100, 999)}"
+        observers = [
+            "wc -l s12_stream.txt",
+            "cksum s12_stream.txt",
+            "sort s12_stream.txt | uniq -c",
+            "head -n 4 s12_stream.txt",
+        ]
+        chosen_obs = engine.rng.sample(observers, k=min(max(1, chord_size - 1), len(observers)))
+        planned = [("shell", f"jail_emit s12_stream.txt {tok}", "s12_producer")]
+        for obs in chosen_obs:
+            planned.append(("shell", obs, "s12_observer"))
+        return planned
+
+    def plan_chord(self, engine, chord_size=3):
+        rid = engine.round_count
+        curiosity_mode = engine.boredom_streak >= 3
+        mode_tag = "normal"
+        role_a = "Agent A (Wild Explorer)"
+        role_b = "Agent B (Strict Verifier)"
+
+        if curiosity_mode:
+            engine.curiosity_triggers += 1
+            engine.last_curiosity_round = rid
+            mode_tag = "curiosity_escape"
+            role_a = "Agent A (Boundary Provocateur)"
+            role_b = "Agent B (Counterexample Judge)"
+            if engine.spes_entropy:
+                seed_val, _, _ = engine.entropy_source.sample()
+                engine.rng.seed(seed_val ^ rid)
+            planned = []
+            if engine.target_mode == "both":
+                planned.extend(self._curiosity_probes(engine, "os", max(1, chord_size // 2)))
+                planned.extend(self._curiosity_probes(engine, "shell", chord_size - len(planned)))
+            else:
+                planned.extend(self._curiosity_probes(engine, engine.target_mode, chord_size))
+        elif engine.shell_term and (rid % 5 == 0):
+            # S32 Self-Coding SPES-32 Assembly Probe (valid & negative mutation)
+            mode_tag = "s32_self_coding"
+            role_a = "Agent A (Self-Coder)"
+            role_b = "Agent B (Compiler/VM Judge)"
+            ch_code = engine.rng.choice(range(75, 91))
+            val_a = engine.rng.randint(1, 9)
+            val_b = engine.rng.randint(1, 9)
+            good_asm = (
+                f"spes_asm .org 0x1000 ~ LDI R1, {val_a} ~ LDI R2, {val_b} ~ "
+                f"ADD R3, R1, R2 ~ ADDI R3, R3, {ch_code - 10} ~ LDI R4, 0xF000 ~ "
+                f"ST [R4], R3 ~ LDI R4, 0xF010 ~ LDI R5, 1 ~ ST [R4], R5 ~ HLT"
+            )
+            bad_asm = f"spes_asm .org 0x1000 ~ LDI R99, {val_a} ~ HLT"
+            planned = [
+                ("shell", good_asm, "s32_asm_emit"),
+                ("shell", bad_asm, "s32_asm_neg_probe"),
+            ]
+            if engine.os_term and chord_size >= 3:
+                planned.append(("os", "ticks", "s32_cross_check"))
+        elif engine.shell_term and (rid % 4 == 2):
+            # S12 Producer-Observer concurrent file chord
+            mode_tag = "s12_producer_observer"
+            role_a = "Agent A (Stream Producer)"
+            role_b = "Agent B (Cross-Process Observer)"
+            planned = self._producer_observer_chord(engine, rid, chord_size)
+        else:
+            if rid % 3 == 0:
+                role_b = "Agent B (Pattern Synthesizer)"
+            planned = []
+            seen_cmds = set()
+            for idx in range(chord_size):
+                t, cmd, strat = engine._pick_action_locked(slot_idx=idx)
+                if (t, cmd) in seen_cmds:
+                    continue
+                seen_cmds.add((t, cmd))
+                planned.append((t, cmd, strat))
+
+        meta = {
+            "mode": mode_tag,
+            "curiosity_triggered": curiosity_mode,
+            "boredom_streak": engine.boredom_streak,
+            "role_a": role_a,
+            "role_b": role_b,
+        }
+        return planned, meta
+
+    def synthesize_dialogue(self, engine, rid, planned, records, wall_ms, synergy, total_reward, meta):
+        known_os = sorted(engine.capabilities["os"].keys())
+        known_sh = sorted(engine.capabilities["shell"].keys())
+        prefix = ""
+        if meta["curiosity_triggered"]:
+            prefix = f"[S4/S8 好奇心逃離: 連續 {meta['boredom_streak']} 輪無新發現 → 切換邊界/反向管線/跨目標探測] "
+        elif meta["mode"] == "s12_producer_observer":
+            prefix = "[S12 生產者-觀察者併發和弦: 即時改寫沙盒檔案並同步觀測狀態差] "
+        elif meta["mode"] == "s32_self_coding":
+            prefix = "[S32 沙盒自我寫碼: 自動組譯 SPES-32 組合語言並於 VM 驗證對錯] "
+        hyp = (
+            f"{prefix}已知 OS 指令 {len(known_os)} 個、Shell 工具 {len(known_sh)} 個。"
+            f"本輪併發 {len(planned)} 條試探："
+            + " ‖ ".join(f"[{t}] {c}" for t, c, _ in planned)
+        )
+        notes = []
+        for r in records:
+            tag = "新發現" if r["novel"] else ("動態變化" if r["dynamic"] else "重複/無效")
+            extra = f" 學到{r['learned']}" if r["learned"] else ""
+            preview = r["output"].splitlines()[0][:45] if r["output"] else "<empty>"
+            notes.append(f"[{r['target']}] `{r['cmd']}` → {tag}(rc={r['exit_code']}){extra}: {preview}")
+        verdict = (
+            f"併發完成（{wall_ms}ms, 協同獎勵+{synergy}, 總分+{total_reward}）："
+            + "；".join(notes)
+        )
+        return hyp, verdict
+
+
+class LocalLLMBrainAdapter(BrainAdapter):
+    """S26: Local LLM plug-in adapter with safe fallback to RuleEvolutionBrain."""
+
+    name = "local_llm"
+
+    def __init__(self, llm_fn=None):
+        self.llm_fn = llm_fn
+        self.fallback = RuleEvolutionBrain()
+
+    def plan_chord(self, engine, chord_size=3):
+        if self.llm_fn is None:
+            planned, meta = self.fallback.plan_chord(engine, chord_size=chord_size)
+            meta["adapter"] = "local_llm(fallback_rule)"
+            return planned, meta
+        try:
+            prompt = json.dumps({
+                "round": engine.round_count,
+                "boredom_streak": engine.boredom_streak,
+                "os_known": sorted(engine.capabilities["os"].keys()),
+                "shell_known": sorted(engine.capabilities["shell"].keys())[:20],
+                "chord_size": chord_size,
+            }, ensure_ascii=False)
+            raw = self.llm_fn(prompt)
+            items = json.loads(raw)
+            planned = []
+            for it in items[:chord_size]:
+                tgt = it.get("target", "shell")
+                if tgt not in ("os", "shell"):
+                    continue
+                if tgt == "os" and not engine.os_term:
+                    tgt = "shell"
+                if tgt == "shell" and not engine.shell_term:
+                    tgt = "os"
+                planned.append((tgt, str(it.get("cmd", "")), "llm_proposed"))
+            if planned:
+                return planned, {
+                    "mode": "llm_guided",
+                    "curiosity_triggered": engine.boredom_streak >= 3,
+                    "boredom_streak": engine.boredom_streak,
+                    "role_a": "Agent A (LocalLLM Explorer)",
+                    "role_b": "Agent B (Strict Verifier)",
+                    "adapter": "local_llm",
+                }
+        except Exception:
+            pass
+        planned, meta = self.fallback.plan_chord(engine, chord_size=chord_size)
+        meta["adapter"] = "local_llm(fallback_rule)"
+        return planned, meta
+
+    def synthesize_dialogue(self, engine, rid, planned, records, wall_ms, synergy, total_reward, meta):
+        return self.fallback.synthesize_dialogue(engine, rid, planned, records, wall_ms, synergy, total_reward, meta)
+
+
 class SpesProbeEngine:
     """Closed-loop Action -> Terminal -> Feedback -> Memory evolutionary explorer."""
 
-    def __init__(self, target="both", seed=42, trace_path="/tmp/spes_probe_trace.jsonl"):
+    def __init__(
+        self,
+        target="both",
+        seed=42,
+        trace_path="/tmp/spes_probe_trace.jsonl",
+        brain=None,
+        spes_entropy=False,
+    ):
         self.lock = threading.Lock()
-        self.rng = random.Random(seed)
+        self.spes_entropy = spes_entropy
+        self.entropy_source = SpesEntropySource()
+        self.entropy_hex = ""
+        self.entropy_kind = "deterministic_seed"
+        eff_seed = seed
+        if spes_entropy or seed == 0:
+            s_val, s_hex, s_kind = self.entropy_source.sample()
+            eff_seed = s_val ^ (seed if seed else 0)
+            self.entropy_hex = s_hex
+            self.entropy_kind = s_kind
+        self.seed = eff_seed
+        self.rng = random.Random(eff_seed)
+        self.brain = brain if brain is not None else RuleEvolutionBrain()
         self.target_mode = target
         self.trace_path = trace_path
         if os.path.exists(self.trace_path):
@@ -330,6 +749,10 @@ class SpesProbeEngine:
         self.dialogue = deque(maxlen=80)
         self.chords = deque(maxlen=60)
         self.round_count = 0
+        self.boredom_streak = 0
+        self.curiosity_triggers = 0
+        self.last_curiosity_round = 0
+        self.s12_synergy_count = 0
         self.sft_records = []
         self.dpo_records = []
         self.good_pool = {"os": deque(maxlen=30), "shell": deque(maxlen=30)}
@@ -492,7 +915,7 @@ class SpesProbeEngine:
                         if cand not in self.shell_tried:
                             self.shell_queue.append(cand)
             if res["exit_code"] == 0 and out:
-                if cmd not in self.shell_good_cmds and "|" not in cmd and "--help" not in cmd:
+                if cmd not in self.shell_good_cmds and "|" not in cmd and "--help" not in cmd and not cmd.startswith("jail_"):
                     self.shell_good_cmds.append(cmd)
                 entry = self.capabilities["shell"].setdefault(
                     base_bin, {"flags": [], "working": [], "pipelines": [], "sample": ""}
@@ -540,28 +963,15 @@ class SpesProbeEngine:
             return self._evaluate_action_locked(target, cmd, strategy, res)
 
     def swarm_round(self, chord_size=3):
-        """S1 + S11 + S21-S23: Dual-Agent dialogue driving concurrent multi-command chord."""
+        """S1/S2/S4/S8/S11/S12/S21-S26: BrainAdapter-driven dialogue + concurrent chords."""
         with self.lock:
             self.round_count += 1
             rid = self.round_count
-            planned = []
-            seen_cmds = set()
-            for idx in range(chord_size):
-                t, cmd, strat = self._pick_action_locked(slot_idx=idx)
-                if (t, cmd) in seen_cmds:
-                    continue
-                seen_cmds.add((t, cmd))
-                planned.append((t, cmd, strat))
-
+            planned, meta = self.brain.plan_chord(self, chord_size=chord_size)
             known_os = sorted(self.capabilities["os"].keys())
             known_sh = sorted(self.capabilities["shell"].keys())
-            hyp = (
-                f"已知 OS 指令 {len(known_os)} 個、Shell 工具 {len(known_sh)} 個。"
-                f"本輪併發 {len(planned)} 條試探："
-                + " ‖ ".join(f"[{t}] {c}" for t, c, _ in planned)
-            )
 
-        # Execute all commands in the chord concurrently (S11)
+        # Execute all commands in the chord concurrently (S11/S12)
         t0 = time.monotonic()
         futures = []
         for t, cmd, strat in planned:
@@ -576,31 +986,53 @@ class SpesProbeEngine:
                 for t, cmd, strat, res in raw_results
             ]
             active_discoveries = sum(1 for r in records if r["novel"] or r["dynamic"])
-            synergy = 15 if active_discoveries >= 2 else 0
+            if active_discoveries == 0:
+                self.boredom_streak += 1
+            else:
+                self.boredom_streak = 0
+
+            has_producer = any(r["strategy"] == "s12_producer" for r in records)
+            obs_changed = any(
+                r["strategy"] == "s12_observer" and (r["dynamic"] or r["novel"])
+                for r in records
+            )
+            cross_process_synergy = bool(has_producer and obs_changed)
+            if cross_process_synergy:
+                self.s12_synergy_count += 1
+
+            synergy = 15 if (active_discoveries >= 2 or cross_process_synergy) else 0
             total_reward = sum(r["reward"] for r in records) + synergy
 
-            notes = []
-            for r in records:
-                tag = "新發現" if r["novel"] else ("動態變化" if r["dynamic"] else "重複/無效")
-                extra = f" 學到{r['learned']}" if r["learned"] else ""
-                preview = (r["output"].splitlines()[0][:45] if r["output"] else "<empty>")
-                notes.append(f"[{r['target']}] `{r['cmd']}` → {tag}(rc={r['exit_code']}){extra}: {preview}")
-            verdict = (
-                f"併發完成（{wall_ms}ms, 協同獎勵+{synergy}, 總分+{total_reward}）："
-                + "；".join(notes)
+            hyp, verdict = self.brain.synthesize_dialogue(
+                self, rid, planned, records, wall_ms, synergy, total_reward, meta
             )
 
-            self.dialogue.appendleft({"round": rid, "speaker": "Agent A (Explorer)", "text": hyp, "chord": [f"{r['target']}:{r['cmd']}" for r in records]})
-            self.dialogue.appendleft({"round": rid, "speaker": "Agent B (Verifier)", "text": verdict, "reward": total_reward})
+            self.dialogue.appendleft({
+                "round": rid,
+                "speaker": meta.get("role_a", "Agent A (Explorer)"),
+                "text": hyp,
+                "mode": meta.get("mode", "normal"),
+                "chord": [f"{r['target']}:{r['cmd']}" for r in records],
+            })
+            self.dialogue.appendleft({
+                "round": rid,
+                "speaker": meta.get("role_b", "Agent B (Verifier)"),
+                "text": verdict,
+                "reward": total_reward,
+                "cross_process_synergy": cross_process_synergy,
+            })
             self.chords.appendleft({
                 "round": rid,
+                "mode": meta.get("mode", "normal"),
+                "curiosity_triggered": meta.get("curiosity_triggered", False),
+                "cross_process_synergy": cross_process_synergy,
                 "wall_ms": wall_ms,
                 "synergy": synergy,
                 "total_reward": total_reward,
                 "items": [
                     {
-                        "target": r["target"], "cmd": r["cmd"], "rc": r["exit_code"],
-                        "novel": r["novel"], "dynamic": r["dynamic"],
+                        "target": r["target"], "cmd": r["cmd"], "strategy": r["strategy"],
+                        "rc": r["exit_code"], "novel": r["novel"], "dynamic": r["dynamic"],
                         "latency_ms": r["latency_ms"], "learned": r["learned"],
                     }
                     for r in records
@@ -609,7 +1041,7 @@ class SpesProbeEngine:
 
             # S22: Build SFT Multi-Turn Agent Trajectory for high-signal rounds
             if total_reward > 0:
-                obs_summary = f"OS已知={known_os}, Shell已驗證={len(known_sh)}"
+                obs_summary = f"OS已知={known_os}, Shell已驗證={len(known_sh)}, boredom_streak={meta.get('boredom_streak', 0)}"
                 tool_obs = "\n".join(
                     f"[{r['target']}] $ {r['cmd']} (rc={r['exit_code']}, {r['latency_ms']}ms)\n{r['output'][:220]}"
                     for r in records
@@ -618,7 +1050,7 @@ class SpesProbeEngine:
                     "messages": [
                         {"role": "system", "content": "你是自主終端試探 Agent，根據目前環境記憶提出並行指令組合，並依真實輸出更新能力圖譜。"},
                         {"role": "user", "content": f"目前觀測：{obs_summary}\n請決定下一組並行試探動作。"},
-                        {"role": "assistant", "content": json.dumps({"hypothesis": hyp, "chord": [{"target": r["target"], "cmd": r["cmd"]} for r in records]}, ensure_ascii=False)},
+                        {"role": "assistant", "content": json.dumps({"hypothesis": hyp, "mode": meta.get("mode"), "chord": [{"target": r["target"], "cmd": r["cmd"]} for r in records]}, ensure_ascii=False)},
                         {"role": "user", "content": f"終端機真實回饋：\n{tool_obs}"},
                         {"role": "assistant", "content": verdict},
                     ],
@@ -640,6 +1072,9 @@ class SpesProbeEngine:
 
             return {
                 "round": rid,
+                "mode": meta.get("mode", "normal"),
+                "curiosity_triggered": meta.get("curiosity_triggered", False),
+                "cross_process_synergy": cross_process_synergy,
                 "hypothesis": hyp,
                 "verdict": verdict,
                 "wall_ms": wall_ms,
@@ -648,21 +1083,84 @@ class SpesProbeEngine:
                 "records": records,
             }
 
-    def export_datasets(self, sft_path="/tmp/spes_sft_dataset.jsonl", dpo_path="/tmp/spes_dpo_dataset.jsonl"):
+    def _build_qa_records_locked(self):
+        """S24: Generate grounded Self-QA pairs strictly from observed capabilities."""
+        qa = []
+        os_caps = sorted(self.capabilities["os"].items())
+        if os_caps:
+            qa.append({
+                "id": "os_inventory",
+                "target": "os",
+                "question": "What valid commands have been discovered in the target OS terminal?",
+                "answer": ", ".join(k for k, _ in os_caps),
+                "evidence_count": len(os_caps),
+            })
+        for cmd_name, info in os_caps:
+            qa.append({
+                "id": f"os_cmd_{cmd_name}",
+                "target": "os",
+                "question": f"In the target OS terminal, what behavior and output does `{info['cmd']}` produce?",
+                "answer": f"kind={info['kind']}, hits={info['hits']}, sample={info['sample']}",
+                "cmd": info["cmd"],
+            })
+
+        sh_caps = sorted(self.capabilities["shell"].items())
+        if sh_caps:
+            qa.append({
+                "id": "shell_inventory",
+                "target": "shell",
+                "question": "Which sandboxed shell utilities have been verified on this host?",
+                "answer": ", ".join(k for k, _ in sh_caps),
+                "evidence_count": len(sh_caps),
+            })
+        for bin_name, info in sh_caps:
+            flags_str = " ".join(info.get("flags", [])[:10]) or "(no flags discovered)"
+            pipes_str = " ; ".join(info.get("pipelines", [])[:3]) or "(none)"
+            qa.append({
+                "id": f"shell_bin_{bin_name}",
+                "target": "shell",
+                "question": f"What flags, working invocations, and pipelines were observed for `{bin_name}`?",
+                "answer": f"flags=[{flags_str}]; working={info.get('working', [])[:3]}; pipelines=[{pipes_str}]; sample={info.get('sample', '')}",
+                "bin": bin_name,
+            })
+
+        for c in list(self.chords):
+            if c.get("cross_process_synergy"):
+                qa.append({
+                    "id": f"s12_synergy_r{c['round']}",
+                    "target": "shell",
+                    "question": f"What cross-process producer-observer behavior was observed in swarm round {c['round']}?",
+                    "answer": json.dumps(c["items"], ensure_ascii=False),
+                })
+        return qa
+
+    def export_datasets(
+        self,
+        sft_path="/tmp/spes_sft_dataset.jsonl",
+        dpo_path="/tmp/spes_dpo_dataset.jsonl",
+        qa_path="/tmp/spes_qa_dataset.jsonl",
+    ):
         with self.lock:
+            qa_records = self._build_qa_records_locked()
             with open(sft_path, "w", encoding="utf-8") as fs:
                 for row in self.sft_records:
                     fs.write(json.dumps(row, ensure_ascii=False) + "\n")
             with open(dpo_path, "w", encoding="utf-8") as fd:
                 for row in self.dpo_records:
                     fd.write(json.dumps(row, ensure_ascii=False) + "\n")
+            with open(qa_path, "w", encoding="utf-8") as fq:
+                for row in qa_records:
+                    fq.write(json.dumps(row, ensure_ascii=False) + "\n")
             return {
                 "sft_path": sft_path,
                 "sft_count": len(self.sft_records),
                 "dpo_path": dpo_path,
                 "dpo_count": len(self.dpo_records),
+                "qa_path": qa_path,
+                "qa_count": len(qa_records),
                 "sft_sample": self.sft_records[-1] if self.sft_records else None,
                 "dpo_sample": self.dpo_records[-1] if self.dpo_records else None,
+                "qa_sample": qa_records[-1] if qa_records else None,
             }
 
     def snapshot(self):
@@ -671,6 +1169,12 @@ class SpesProbeEngine:
                 "step": self.step_count,
                 "round": self.round_count,
                 "target_mode": self.target_mode,
+                "brain": self.brain.name,
+                "entropy_kind": self.entropy_kind,
+                "entropy_hex": self.entropy_hex,
+                "boredom_streak": self.boredom_streak,
+                "curiosity_triggers": self.curiosity_triggers,
+                "s12_synergy_count": self.s12_synergy_count,
                 "novel_templates": len(self.seen_templates),
                 "os_discovered_tokens": list(self.os_discovered_tokens),
                 "os_respawns": self.os_term.respawns if self.os_term else 0,
@@ -944,13 +1448,21 @@ def main():
     parser.add_argument("--target", choices=("os", "shell", "both"), default="both")
     parser.add_argument("--steps", type=int, default=20)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--brain", choices=("rule", "llm"), default="rule", help="S26 BrainAdapter backend")
+    parser.add_argument("--spes-entropy", action="store_true", help="S29 Seed/perturb RNG from SPES VM entropy")
     parser.add_argument("--swarm", action="store_true", help="Run Dual-Agent dialogue + concurrent chords")
-    parser.add_argument("--export", action="store_true", help="Export SFT and DPO JSONL datasets")
+    parser.add_argument("--export", action="store_true", help="Export SFT, DPO, and Self-QA JSONL datasets")
     parser.add_argument("--web", action="store_true", help="Run interactive web UI")
     parser.add_argument("--port", type=int, default=8766)
     args = parser.parse_args()
 
-    engine = SpesProbeEngine(target=args.target, seed=args.seed)
+    brain = LocalLLMBrainAdapter() if args.brain == "llm" else RuleEvolutionBrain()
+    engine = SpesProbeEngine(
+        target=args.target,
+        seed=args.seed,
+        brain=brain,
+        spes_entropy=args.spes_entropy,
+    )
     if args.web:
         serve_web(engine, args.port)
         return
@@ -972,6 +1484,8 @@ def main():
                 )
         snap = engine.snapshot()
         print("\n=== Discovered Capability Summary ===")
+        print(f"Brain={snap['brain']} | Entropy={snap['entropy_kind']}({snap['entropy_hex'] or 'seed'})")
+        print(f"Curiosity triggers={snap['curiosity_triggers']} | S12 cross-process synergies={snap['s12_synergy_count']}")
         print(f"OS discovered tokens: {snap['os_discovered_tokens']} (respawns={snap['os_respawns']})")
         print(f"OS verified capabilities: {sorted(snap['capabilities']['os'].keys())}")
         print(f"Shell binaries inventoried: {snap['shell_inventory_count']}")
@@ -982,6 +1496,7 @@ def main():
             exp = engine.export_datasets()
             print(f"Exported SFT: {exp['sft_count']} -> {exp['sft_path']}")
             print(f"Exported DPO: {exp['dpo_count']} -> {exp['dpo_path']}")
+            print(f"Exported QA:  {exp['qa_count']} -> {exp['qa_path']}")
     finally:
         engine.close()
 
