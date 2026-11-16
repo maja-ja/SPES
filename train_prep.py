@@ -126,7 +126,35 @@ def check_backends():
     return avail
 
 
-def pack_datasets(sft_in, dpo_in, out_dir, seed=42):
+def dream_replay_dpo_to_sft(dpo_rows, max_dreams=100):
+    """S37: Synthesize error-recovery multi-turn SFT trajectories from verified DPO contrasts."""
+    dreams = []
+    for row in dpo_rows[:max_dreams]:
+        try:
+            good = json.loads(row["chosen"])
+            bad = json.loads(row["rejected"])
+        except Exception:
+            continue
+        bad_cmd = bad.get("cmd", "")
+        bad_reason = bad.get("reason", "<empty>")
+        good_cmd = good.get("cmd", "")
+        good_rew = good.get("observed_reward", 0)
+        if not (bad_cmd and good_cmd):
+            continue
+        dreams.append({
+            "messages": [
+                {"role": "system", "content": "你是自主終端試探 Agent，能從失敗的終端回饋中修正策略並產出有效指令。"},
+                {"role": "user", "content": row["prompt"]},
+                {"role": "assistant", "content": json.dumps({"cmd": bad_cmd}, ensure_ascii=False)},
+                {"role": "user", "content": f"上次嘗試失敗（reward=0）：{bad_reason}。請根據錯誤修正並重試。"},
+                {"role": "assistant", "content": json.dumps({"reflection": "放棄無效試探，改用高資訊回饋指令", "cmd": good_cmd, "expected_reward": good_rew}, ensure_ascii=False)},
+            ],
+            "dream": True,
+        })
+    return dreams
+
+
+def pack_datasets(sft_in, dpo_in, out_dir, seed=42, include_dream=False):
     os.makedirs(out_dir, exist_ok=True)
     raw_sft = load_jsonl(sft_in)
     raw_dpo = load_jsonl(dpo_in)
@@ -152,6 +180,12 @@ def pack_datasets(sft_in, dpo_in, out_dir, seed=42):
 
     clean_sft = dedupe_rows(clean_sft, lambda r: json.dumps(r["messages"], sort_keys=True, ensure_ascii=False))
     clean_dpo = dedupe_rows(clean_dpo, lambda r: f"{r['prompt']}|{r['chosen']}|{r['rejected']}")
+
+    dream_count = 0
+    if include_dream and clean_dpo:
+        dreams = dream_replay_dpo_to_sft(clean_dpo)
+        dream_count = len(dreams)
+        clean_sft.extend(dreams)
 
     sft_train, sft_val = split_train_val(clean_sft, val_ratio=0.1, seed=seed)
     dpo_train, dpo_val = split_train_val(clean_dpo, val_ratio=0.1, seed=seed)
@@ -193,6 +227,7 @@ def pack_datasets(sft_in, dpo_in, out_dir, seed=42):
         "dpo_train": len(dpo_train),
         "dpo_valid": len(dpo_val),
         "avg_sft_chars": avg_chars,
+        "dream_replay_added": dream_count,
         "secrets_redacted": total_redactions,
         "out_dir": out_dir,
         "mlx_config": cfg_path,
@@ -209,9 +244,10 @@ def main():
     parser.add_argument("--dpo", default="/tmp/spes_flywheel/master_dpo.jsonl")
     parser.add_argument("--out", default="/tmp/spes_flywheel/packed")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--dream", action="store_true", help="S37: synthesize counterfactual error-recovery SFT from DPO")
     args = parser.parse_args()
 
-    rep = pack_datasets(args.sft, args.dpo, args.out, seed=args.seed)
+    rep = pack_datasets(args.sft, args.dpo, args.out, seed=args.seed, include_dream=args.dream)
     print(json.dumps(rep, indent=2, ensure_ascii=False))
 
 

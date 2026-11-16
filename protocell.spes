@@ -1,0 +1,562 @@
+; ============================================================================
+; protocell.spes - Era-3 Compartmentalization, Semipermeable Membrane,
+;                  Parasite Defense & Protocell Division (M233-M240)
+;
+; 16 spatial compartments (0..15):
+;   cell_core[c] : internal autocatalytic core (0..30)
+;   cell_prod[c] : accumulated biomass/metabolite (0..32)
+;   cell_mem[c]  : membrane shield (0 = naked M233, >0 = semipermeable M236)
+;   cell_para[c] : parasitic replicator load (0..16)
+;   cell_div[c]  : total divisions completed (M239)
+; ============================================================================
+
+.org 0x0000
+    .word 0x0000
+    .word 0x0000
+    .word pc_halt
+
+.org 0x1000
+_start:
+    LDI SP, 0xEFFC
+    LDI R1, msg_hdr
+    CALL puts
+
+    LDI R4, 0xF040
+    LD R0, [R4]
+    CMPI R0, 0
+    JNE seed_ok
+    LDI R0, 0x3141
+seed_ok:
+    LDI R4, base_seed
+    ST [R4], R0
+
+    ; --- Trial 1: Naked Unbounded Soup (M233, mode = 0) ---
+    LDI R4, prng_state
+    ST [R4], R0
+    LDI R1, 0
+    CALL init_cells
+    LDI R1, 0
+    CALL sim_protocells
+    LDI R1, msg_naked
+    CALL puts
+    CALL print_pc_stats
+
+    ; --- Trial 2: Membrane Protocells & Darwinian Division (M235-M240, mode = 1) ---
+    LDI R4, base_seed
+    LD R0, [R4]
+    LDI R4, prng_state
+    ST [R4], R0
+    LDI R1, 1
+    CALL init_cells
+    LDI R1, 1
+    CALL sim_protocells
+    LDI R1, msg_proto
+    CALL puts
+    CALL print_pc_stats
+
+pc_halt:
+    LDI R4, 0xF010
+    LDI R5, 1
+    ST [R4], R5
+    HLT
+
+; ============================================================================
+; init_cells(R1 = mode: 0=all naked, 1=half membrane-bounded protocells)
+; ============================================================================
+init_cells:
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+
+    MOV R5, R1
+    LDI R2, 0
+ic_l:
+    LDI R3, 4
+    MUL R3, R2, R3
+
+    LDI R4, cell_core
+    ADD R4, R4, R3
+    LDI R0, 6
+    ST [R4], R0
+
+    LDI R4, cell_prod
+    ADD R4, R4, R3
+    LDI R0, 4
+    ST [R4], R0
+
+    LDI R4, cell_para
+    ADD R4, R4, R3
+    LDI R0, 1
+    ST [R4], R0
+
+    LDI R4, cell_div
+    ADD R4, R4, R3
+    LDI R0, 0
+    ST [R4], R0
+
+    LDI R4, cell_mem
+    ADD R4, R4, R3
+    CMPI R5, 0
+    JEQ ic_naked
+    ; Even cells start with nascent membrane (mem=6), odd start naked (mem=0)
+    LDI R0, 1
+    AND R0, R2, R0
+    CMPI R0, 0
+    JEQ ic_mem
+ic_naked:
+    LDI R0, 0
+    JMP ic_m_st
+ic_mem:
+    LDI R0, 6
+ic_m_st:
+    ST [R4], R0
+
+    ADDI R2, R2, 1
+    CMPI R2, 16
+    JNE ic_l
+
+    LDI R4, total_divs
+    LDI R0, 0
+    ST [R4], R0
+
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    RET
+
+; ============================================================================
+; sim_protocells(R1 = mode) -> 2048 stochastic cell/parasite/division steps
+; ============================================================================
+sim_protocells:
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    PUSH R6
+    PUSH R7
+    PUSH R8
+    PUSH R9
+    PUSH R10
+
+    MOV R10, R1
+    LDI R9, 0                   ; step = 0..2047
+sp_loop:
+    CALL next_rand
+    LDI R1, 15
+    AND R5, R0, R1              ; c = 0..15
+    LDI R3, 4
+    MUL R6, R5, R3              ; offset = c * 4
+
+    ; Load cell_mem[c] -> R7, cell_core[c] -> R8
+    LDI R4, cell_mem
+    ADD R4, R4, R6
+    LD R7, [R4]
+
+    LDI R4, cell_core
+    ADD R4, R4, R6
+    LD R8, [R4]
+
+    ; 1. External parasite infiltration (M233/M236):
+    ;    Naked cells (mem == 0) suffer high parasite influx (1/4);
+    ;    Semipermeable membrane (mem > 0) blocks 93% of parasites (1/32)!
+    CALL next_rand
+    CMPI R7, 0
+    JEQ sp_p_naked
+    LDI R1, 31
+    JMP sp_p_chk
+sp_p_naked:
+    LDI R1, 3
+sp_p_chk:
+    AND R1, R0, R1
+    CMPI R1, 0
+    JNE sp_metab
+    LDI R4, cell_para
+    ADD R4, R4, R6
+    LD R2, [R4]
+    CMPI R2, 16
+    JGT sp_metab
+    ADDI R2, R2, 1
+    ST [R4], R2
+
+sp_metab:
+    ; 2. Parasites drain core (parasite steals 1 core if para >= core/2 + 2)
+    LDI R4, cell_para
+    ADD R4, R4, R6
+    LD R2, [R4]                 ; para
+    CMPI R2, 0
+    JEQ sp_grow
+    CMPI R8, 0
+    JEQ sp_grow
+    ; If para > 2: steal 1 core -> boost para
+    CMPI R2, 2
+    JLT sp_grow
+    ADDI R8, R8, -1
+    LDI R4, cell_core
+    ADD R4, R4, R6
+    ST [R4], R8
+    CMPI R2, 14
+    JGT sp_grow
+    ADDI R2, R2, 1
+    LDI R4, cell_para
+    ADD R4, R4, R6
+    ST [R4], R2
+
+sp_grow:
+    ; 3. Autocatalytic growth & membrane maintenance (if core > 0)
+    CMPI R8, 1
+    JLT sp_decay
+    ; Membrane retains catalysis -> faster prod growth (+2 if mem>0, +1 if naked)
+    LDI R4, cell_prod
+    ADD R4, R4, R6
+    LD R3, [R4]
+    CMPI R7, 0
+    JGT sp_g_mem
+    ADDI R3, R3, 1
+    JMP sp_g_st
+sp_g_mem:
+    ADDI R3, R3, 2
+sp_g_st:
+    ST [R4], R3
+
+    ; Reinvest into core up to 16 when prod >= 6 and para < 4
+    CMPI R3, 6
+    JLT sp_chk_div
+    CMPI R8, 16
+    JGT sp_chk_div
+    LDI R4, cell_para
+    ADD R4, R4, R6
+    LD R2, [R4]
+    CMPI R2, 4
+    JGT sp_chk_div
+    ADDI R8, R8, 1
+    LDI R4, cell_core
+    ADD R4, R4, R6
+    ST [R4], R8
+
+sp_chk_div:
+    ; 4. M238-M240 Protocell Growth & Division (when mem > 0 and prod >= 16 and core >= 4):
+    ;    Divides into neighbor (c + 1) & 15 if neighbor is weaker (lower core or higher para)
+    CMPI R7, 0
+    JEQ sp_decay
+    CMPI R3, 16
+    JLT sp_decay
+    CMPI R8, 4
+    JLT sp_decay
+
+    ; Neighbor slot d = (c + 1) & 15
+    ADDI R1, R5, 1
+    LDI R2, 15
+    AND R1, R1, R2
+    LDI R2, 4
+    MUL R2, R1, R2              ; d_off
+
+    ; Check if neighbor is empty/weak (mem[d] == 0 or core[d] < core[c])
+    LDI R4, cell_mem
+    ADD R4, R4, R2
+    LD R0, [R4]
+    CMPI R0, 0
+    JEQ sp_do_div
+    LDI R4, cell_core
+    ADD R4, R4, R2
+    LD R0, [R4]
+    CMP R0, R8
+    JLT sp_do_div
+    JMP sp_decay
+
+sp_do_div:
+    ; Halve mother core & prod; daughter inherits half core, half prod, fresh membrane=6, para=0!
+    LDI R1, 1
+    SHR R8, R8, R1              ; half core
+    SHR R3, R3, R1              ; half prod
+
+    LDI R4, cell_core
+    ADD R4, R4, R6
+    ST [R4], R8
+    LDI R4, cell_core
+    ADD R4, R4, R2
+    ST [R4], R8
+
+    LDI R4, cell_prod
+    ADD R4, R4, R6
+    ST [R4], R3
+    LDI R4, cell_prod
+    ADD R4, R4, R2
+    ST [R4], R3
+
+    LDI R4, cell_mem
+    ADD R4, R4, R2
+    LDI R0, 6
+    ST [R4], R0
+
+    LDI R4, cell_para
+    ADD R4, R4, R2
+    LDI R0, 0
+    ST [R4], R0
+
+    LDI R4, cell_div
+    ADD R4, R4, R6
+    LD R0, [R4]
+    ADDI R0, R0, 1
+    ST [R4], R0
+
+    LDI R4, total_divs
+    LD R0, [R4]
+    ADDI R0, R0, 1
+    ST [R4], R0
+
+sp_decay:
+    ; Background parasite & biomass turnover (1/8 chance)
+    CALL next_rand
+    LDI R1, 7
+    AND R0, R0, R1
+    CMPI R0, 0
+    JNE sp_next
+    LDI R4, cell_para
+    ADD R4, R4, R6
+    LD R2, [R4]
+    CMPI R2, 0
+    JEQ sp_next
+    ADDI R2, R2, -1
+    ST [R4], R2
+
+sp_next:
+    ADDI R9, R9, 1
+    CMPI R9, 2048
+    JNE sp_loop
+
+    POP R10
+    POP R9
+    POP R8
+    POP R7
+    POP R6
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    RET
+
+; ============================================================================
+; print_pc_stats
+; ============================================================================
+print_pc_stats:
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    PUSH R6
+    PUSH R7
+    PUSH R8
+    PUSH R9
+
+    LDI R5, 0                   ; mem_cells
+    LDI R6, 0                   ; healthy_cells (core >= 4)
+    LDI R7, 0                   ; sum_core
+    LDI R8, 0                   ; sum_para
+    LDI R9, 0                   ; sum_prod
+    LDI R2, 0
+pps_l:
+    LDI R3, 4
+    MUL R3, R2, R3
+    LDI R4, cell_mem
+    ADD R4, R4, R3
+    LD R0, [R4]
+    CMPI R0, 0
+    JEQ pps_c
+    ADDI R5, R5, 1
+pps_c:
+    LDI R4, cell_core
+    ADD R4, R4, R3
+    LD R0, [R4]
+    ADD R7, R7, R0
+    CMPI R0, 4
+    JLT pps_p
+    ADDI R6, R6, 1
+pps_p:
+    LDI R4, cell_para
+    ADD R4, R4, R3
+    LD R0, [R4]
+    ADD R8, R8, R0
+
+    LDI R4, cell_prod
+    ADD R4, R4, R3
+    LD R0, [R4]
+    ADD R9, R9, R0
+
+    ADDI R2, R2, 1
+    CMPI R2, 16
+    JNE pps_l
+
+    LDI R1, lbl_mem
+    CALL puts
+    MOV R1, R5
+    CALL print_uint
+
+    LDI R1, lbl_hlth
+    CALL puts
+    MOV R1, R6
+    CALL print_uint
+
+    LDI R1, lbl_divs
+    CALL puts
+    LDI R4, total_divs
+    LD R1, [R4]
+    CALL print_uint
+
+    LDI R1, lbl_core
+    CALL puts
+    MOV R1, R7
+    CALL print_uint
+
+    LDI R1, lbl_para
+    CALL puts
+    MOV R1, R8
+    CALL print_uint
+
+    LDI R1, lbl_prod
+    CALL puts
+    MOV R1, R9
+    CALL print_uint
+
+    LDI R1, '\n'
+    CALL putc
+
+    POP R9
+    POP R8
+    POP R7
+    POP R6
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    POP R1
+    RET
+
+next_rand:
+    PUSH R1
+    PUSH R2
+    PUSH R4
+    LDI R4, prng_state
+    LD R0, [R4]
+    LDI R1, 13
+    SHL R2, R0, R1
+    XOR R0, R0, R2
+    LDI R1, 17
+    SHR R2, R0, R1
+    XOR R0, R0, R2
+    LDI R1, 5
+    SHL R2, R0, R1
+    XOR R0, R0, R2
+    ST [R4], R0
+    POP R4
+    POP R2
+    POP R1
+    RET
+
+putc:
+    PUSH R4
+    LDI R4, 0xF000
+    ST [R4], R1
+    POP R4
+    RET
+
+puts:
+    PUSH R4
+    PUSH R5
+    LDI R4, 0xF000
+ps_l:
+    LDB R5, [R1]
+    CMPI R5, 0
+    JEQ ps_r
+    ST [R4], R5
+    ADDI R1, R1, 1
+    JMP ps_l
+ps_r:
+    POP R5
+    POP R4
+    RET
+
+print_uint:
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    CMPI R1, 0
+    JNE pu_nz
+    LDI R1, '0'
+    CALL putc
+    JMP pu_dn
+pu_nz:
+    LDI R2, pow10
+    LDI R3, 0
+pu_o:
+    LD R4, [R2]
+    CMPI R4, 0
+    JEQ pu_dn
+    LDI R5, 0
+pu_d:
+    CMP R1, R4
+    JLT pu_dd
+    SUB R1, R1, R4
+    ADDI R5, R5, 1
+    JMP pu_d
+pu_dd:
+    CMPI R5, 0
+    JNE pu_em
+    CMPI R3, 0
+    JEQ pu_nx
+pu_em:
+    LDI R3, 1
+    PUSH R1
+    ADDI R1, R5, '0'
+    CALL putc
+    POP R1
+pu_nx:
+    ADDI R2, R2, 4
+    JMP pu_o
+pu_dn:
+    POP R5
+    POP R4
+    POP R3
+    POP R2
+    RET
+
+.org 0x3000
+pow10:
+    .word 1000000000
+    .word 100000000
+    .word 10000000
+    .word 1000000
+    .word 100000
+    .word 10000
+    .word 1000
+    .word 100
+    .word 10
+    .word 1
+    .word 0
+
+msg_hdr:   .asciz "=== SPES Era-3 Protocell Compartmentalization (M233-M240) ===\n"
+msg_naked: .asciz "[NAKED M233]          "
+msg_proto: .asciz "[PROTOCELL M238-M240] "
+lbl_mem:   .asciz "MemCells="
+lbl_hlth:  .asciz "/16 | Healthy="
+lbl_divs:  .asciz "/16 | Divisions="
+lbl_core:  .asciz " | TotalCore="
+lbl_para:  .asciz " | TotalPara="
+lbl_prod:  .asciz " | TotalProd="
+
+.org 0x4000
+base_seed:  .word 0
+prng_state: .word 0
+total_divs: .word 0
+cell_core:  .space 64
+cell_prod:  .space 64
+cell_mem:   .space 64
+cell_para:  .space 64
+cell_div:   .space 64
