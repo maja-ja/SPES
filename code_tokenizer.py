@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Asymmetric Bilingual-Input / Code-Only-Output Tokenizer for SPES Code-LM.
+Dual-Channel Dynamic Grammar Tokenizer for SPES Code-Mind.
 
-- Input side: 100% lossless UTF-8 support (handles Chinese, English, symbols)
-  using compact high-byte tokens (<B_80>..<B_FF>, +128 vocab entries).
-- Output side: `output_allowed_mask` strictly permits ONLY ASCII code tokens,
-  Python/Shell idioms, <EOS>, and <SEP> — mathematically preventing the model
-  from generating any human-language prose characters.
+Supports lossless UTF-8 Chinese/English + Python/Shell code tokens, exposing
+channel-specific decoding masks:
+  - router_allowed    : {# CODE:\n, # CMD: , # Q_HUMAN: }
+  - code_only_allowed : strictly ASCII code & control tokens (0% human prose)
+  - lang_allowed      : UTF-8 Chinese/English + ASCII for # Q_HUMAN: and # SAY:
 """
 
 SPECIAL_TOKENS = ["<PAD>", "<BOS>", "<EOS>", "<SEP>"]
@@ -16,6 +16,8 @@ INPUT_ONLY_MARKERS = ["# ASK: "]
 CODE_TOKENS = [
     "# CODE:\n",
     "# CMD: ",
+    "# Q_HUMAN: ",
+    "# SAY: ",
     "# OBS: ",
     "# TRY:\n",
     "# ERR: ",
@@ -99,7 +101,6 @@ class CodeOnlyTokenizer:
                 self.id_to_tok.append(ch)
                 existing.add(ch)
 
-        # UTF-8 high-byte tokens (0x80..0xFF) for lossless Chinese/multilingual input
         self.byte_tok_start = len(self.id_to_tok)
         for b in range(0x80, 0x100):
             self.id_to_tok.append(f"<B_{b:02X}>")
@@ -110,14 +111,31 @@ class CodeOnlyTokenizer:
         self.eos_id = self.tok_to_id["<EOS>"]
         self.sep_id = self.tok_to_id["<SEP>"]
 
+        self.code_hdr_id = self.tok_to_id["# CODE:\n"]
+        self.cmd_hdr_id = self.tok_to_id["# CMD: "]
+        self.qhuman_hdr_id = self.tok_to_id["# Q_HUMAN: "]
+        self.say_hdr_id = self.tok_to_id["# SAY: "]
+        self.fix_hdr_id = self.tok_to_id["# FIX:\n"]
+
         self._multi = sorted(INPUT_ONLY_MARKERS + CODE_TOKENS, key=len, reverse=True)
 
-        # Strict Code-Only output mask: forbids <PAD>, <BOS>, # ASK:, and UTF-8 high bytes
-        self.output_allowed = [True] * len(self.id_to_tok)
-        for idx in (self.pad_id, self.bos_id, self.tok_to_id["# ASK: "]):
+        n_vocab = len(self.id_to_tok)
+        # 1. Strict Code-Only output mask (forbids UTF-8 bytes & language headers)
+        self.output_allowed = [True] * n_vocab
+        for idx in (self.pad_id, self.bos_id, self.tok_to_id["# ASK: "], self.qhuman_hdr_id, self.say_hdr_id):
             self.output_allowed[idx] = False
-        for idx in range(self.byte_tok_start, len(self.id_to_tok)):
+        for idx in range(self.byte_tok_start, n_vocab):
             self.output_allowed[idx] = False
+
+        # 2. Natural-language output mask (for # Q_HUMAN: and # SAY: channels)
+        self.lang_allowed = [True] * n_vocab
+        for idx in (self.pad_id, self.bos_id, self.tok_to_id["# ASK: "], self.code_hdr_id, self.cmd_hdr_id, self.qhuman_hdr_id, self.say_hdr_id, self.fix_hdr_id):
+            self.lang_allowed[idx] = False
+
+        # 3. 1-token channel router mask right after # ASK: ...\n
+        self.router_allowed = [False] * n_vocab
+        for idx in (self.code_hdr_id, self.cmd_hdr_id, self.qhuman_hdr_id):
+            self.router_allowed[idx] = True
 
     @property
     def vocab_size(self):
@@ -176,9 +194,14 @@ class CodeOnlyTokenizer:
 
 if __name__ == "__main__":
     tok = CodeOnlyTokenizer()
-    sample = "# ASK: 幫我算 1 到 5 的平方和\n# CODE:\nxs = [i * i for i in range(1, 6)]\nprint(sum(xs))\n"
+    sample = (
+        "# ASK: 幫我算平方和\n"
+        "# Q_HUMAN: 請問要從 1 算到多少 (n)？\n"
+        "# ASK: 幫我算 1 到 5 的平方和\n"
+        "# CODE:\nxs = [i * i for i in range(1, 6)]\nprint(sum(xs))\n"
+        "# OUT: 55\n# RC: 0\n# SAY: 已完成計算，結果為 55。\n"
+    )
     enc = tok.encode(sample, add_bos=True, add_eos=True)
     dec = tok.decode(enc)
     assert dec == sample, f"Roundtrip mismatch: {dec!r} != {sample!r}"
-    allowed_cnt = sum(1 for x in tok.output_allowed if x)
-    print(f"vocab_size={tok.vocab_size}, code_output_tokens={allowed_cnt}, zh+code roundtrip OK ({len(enc)} tokens)")
+    print(f"vocab_size={tok.vocab_size}, code_out={sum(tok.output_allowed)}, lang_out={sum(tok.lang_allowed)}, dual roundtrip OK ({len(enc)} tokens)")

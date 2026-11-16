@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Bilingual-Input (Chinese/English/Code) -> Code-Only Output Corpus Builder.
+Dual-Channel Bilingual Corpus Builder (Language Inquiry/Report + Code-Only Execution).
 
-Every training episode pairs a natural-language or code prompt (# ASK: / # OBS:)
-with strictly prose-free, verified executable Python or Shell code (# CODE: / # CMD: / # FIX:)
-and real observed output (# OUT: / # RC:).
+Generates three verified episode types:
+  1. Clear Python tasks -> # CODE: ... # OUT: ... # RC: 0 # SAY: ...
+  2. Clear Shell tasks  -> # CMD: ...  # OUT: ... # RC: 0 # SAY: ...
+  3. Ambiguous/missing-parameter tasks -> # Q_HUMAN: <Chinese clarification question>
+  4. Error-to-fix tasks -> # TRY: ... # ERR: ... # FIX: ... # OUT: ... # RC: 0 # SAY: ...
 """
 
 import argparse
@@ -28,7 +30,6 @@ SAFE_BUILTINS = {
 
 
 def run_py_verified(code):
-    """Execute pure Python snippet in-process safely and capture stdout or Exception type."""
     buf = io.StringIO()
     ns = {"__builtins__": SAFE_BUILTINS}
     try:
@@ -45,8 +46,75 @@ def _zh_variants(verbs, cores, tails):
     return [f"{v}{c}{t}" for v in verbs for c in cores for t in tails]
 
 
+def build_clarify_episodes(rng, count=1800):
+    """Build ambiguous/incomplete Chinese queries -> # Q_HUMAN: clarification episodes."""
+    train_eps = []
+    eval_prompts = []
+    seen_eval = set()
+    verbs = ["幫我", "請", "用程式", ""]
+    tails = ["", "一下", "結果"]
+
+    cases = [
+        (
+            ["算平方和", "求 1 到 N 的平方總和", "計算平方相加"],
+            "請問你要算到幾 (n)？",
+            "幫我算出平方和",
+        ),
+        (
+            ["算費氏數列", "求費波那契第幾項", "計算 Fibonacci 項"],
+            "請問要計算費氏數列第幾項 (k)？",
+            "幫我算費氏數列那一項",
+        ),
+        (
+            ["把偶數加起來", "求所有偶數總和", "計算正偶數和"],
+            "請問偶數加總的上限 N 是多少？",
+            "幫我把偶數都加總",
+        ),
+        (
+            ["找出最大的數", "從陣列挑出最大值", "排序並找最大"],
+            "請問要比較的數字陣列是什麼？",
+            "幫我挑出最大的數字",
+        ),
+        (
+            ["把字串反轉", "將文字倒序輸出", "反轉字串內容"],
+            "請問要反轉的字串內容是什麼？",
+            "幫我把字串反過來",
+        ),
+        (
+            ["算不重複元素有幾個", "統計去重後的數量", "計算列表去重長度"],
+            "請問要統計的列表內容是什麼？",
+            "幫我算去重後剩下幾個",
+        ),
+        (
+            ["算兩數乘起來再加", "計算 a 乘 b 加 a"],
+            "請問兩個數字 a 和 b 分別是多少？",
+            "幫我把兩個數字乘起來再加",
+        ),
+        (
+            ["產生數字再算行數", "用 seq 產出再統計幾行"],
+            "請問要用 seq 產生 1 到幾 (n)？",
+            "幫我用 seq 產生行數再計算",
+        ),
+    ]
+
+    for i in range(count):
+        cores, q_text, eval_ask = cases[i % len(cases)]
+        if i < len(cases) * 2 and eval_ask not in seen_eval:
+            seen_eval.add(eval_ask)
+            eval_prompts.append({
+                "prompt": f"# ASK: {eval_ask}\n",
+                "expected_channel": "# Q_HUMAN: ",
+                "expected": q_text,
+                "kind": "zh_clarify",
+            })
+        else:
+            asks = _zh_variants(verbs, cores, tails)
+            ask = rng.choice(asks)
+            train_eps.append(f"# ASK: {ask}\n# Q_HUMAN: {q_text}\n")
+    return train_eps, eval_prompts
+
+
 def build_zh_shell_episodes(sh_term, rng, count=2000):
-    """Generate verified Chinese/English natural-language -> Shell # CMD: episodes."""
     train_eps = []
     eval_prompts = []
     seen_eval = set()
@@ -56,7 +124,7 @@ def build_zh_shell_episodes(sh_term, rng, count=2000):
     for i in range(count):
         kind = i % 7
         n = rng.randint(2, 16)
-        is_eval = (i % 19 == 0)
+        is_eval = (i % 23 == 0)
 
         if kind == 0:
             asks = _zh_variants(verbs, [f"產生 1 到 {n} 並算總行數", f"用 seq 產 {n} 行再統計行數", f"計算 1 至 {n} 一共有幾行"], tails)
@@ -91,22 +159,23 @@ def build_zh_shell_episodes(sh_term, rng, count=2000):
         if res["exit_code"] != 0 or not res["output"]:
             continue
         clean_out, _ = sanitize_text(res["output"].splitlines()[0][:80])
-        if is_eval and eval_ask not in seen_eval and len(eval_prompts) < 15:
+        say = f"Shell 執行成功，結果：{clean_out}。"
+        if is_eval and eval_ask not in seen_eval and len(eval_prompts) < 14:
             seen_eval.add(eval_ask)
             eval_prompts.append({
-                "prompt": f"# ASK: {eval_ask}\n# CMD: ",
+                "prompt": f"# ASK: {eval_ask}\n",
+                "expected_channel": "# CMD: ",
                 "expected_cmd": cmd,
                 "expected": clean_out,
                 "kind": "zh_shell",
             })
         else:
             ask = rng.choice(asks)
-            train_eps.append(f"# ASK: {ask}\n# CMD: {cmd}\n# OUT: {clean_out}\n# RC: 0\n")
+            train_eps.append(f"# ASK: {ask}\n# CMD: {cmd}\n# OUT: {clean_out}\n# RC: 0\n# SAY: {say}\n")
     return train_eps, eval_prompts
 
 
-def build_zh_python_episodes(rng, count=8000):
-    """Generate verified Chinese/English -> pure Python (# CODE: / # FIX:) episodes."""
+def build_zh_python_episodes(rng, count=7200):
     train_eps = []
     eval_prompts = []
     seen_eval = set()
@@ -118,7 +187,7 @@ def build_zh_python_episodes(rng, count=8000):
         a = rng.randint(2, 25)
         b = rng.randint(1, 15)
         n = rng.randint(3, 12)
-        is_eval = (i % 17 == 0)
+        is_eval = (i % 19 == 0)
 
         if kind == 0:
             asks = _zh_variants(verbs, [f"算 1 到 {n} 的平方和", f"求 1 至 {n} 每個數平方總和", f"計算 1..{n} 的平方相加"], tails)
@@ -171,16 +240,18 @@ def build_zh_python_episodes(rng, count=8000):
             fix = f"b = 0\nprint({a} // b if b != 0 else 0)"
             out, rc, _ = run_py_verified(fix)
             assert rc == 0 and out == "0"
-            if is_eval and eval_ask not in seen_eval and len(eval_prompts) < 40:
+            say = f"已避開除零錯誤，安全結果為 {out}。"
+            if is_eval and eval_ask not in seen_eval and len(eval_prompts) < 35:
                 seen_eval.add(eval_ask)
                 eval_prompts.append({
                     "prompt": f"# ASK: {eval_ask}\n# TRY:\n{bad}\n# ERR: {err_name}\n# FIX:\n",
+                    "expected_channel": "# FIX:\n",
                     "expected": "0",
                     "kind": "zh_py_fix",
                 })
             else:
                 ask = rng.choice(asks)
-                train_eps.append(f"# ASK: {ask}\n# TRY:\n{bad}\n# ERR: {err_name}\n# FIX:\n{fix}\n# OUT: {out}\n# RC: 0\n")
+                train_eps.append(f"# ASK: {ask}\n# TRY:\n{bad}\n# ERR: {err_name}\n# FIX:\n{fix}\n# OUT: {out}\n# RC: 0\n# SAY: {say}\n")
             continue
         else:
             asks = _zh_variants(verbs, [f"修正 {a} 與 '{b}' 相加的型別錯誤", f"把 {a} 和文字 '{b}' 轉數字加總"], tails)
@@ -190,39 +261,44 @@ def build_zh_python_episodes(rng, count=8000):
             fix = f"xs = [{a}, {str(b)!r}]\nprint(sum(int(v) for v in xs))"
             out, rc, _ = run_py_verified(fix)
             assert rc == 0 and out == str(a + b)
-            if is_eval and eval_ask not in seen_eval and len(eval_prompts) < 40:
+            say = f"已修正型別並加總，結果為 {out}。"
+            if is_eval and eval_ask not in seen_eval and len(eval_prompts) < 35:
                 seen_eval.add(eval_ask)
                 eval_prompts.append({
                     "prompt": f"# ASK: {eval_ask}\n# TRY:\n{bad}\n# ERR: {err_name}\n# FIX:\n",
+                    "expected_channel": "# FIX:\n",
                     "expected": str(a + b),
                     "kind": "zh_py_fix",
                 })
             else:
                 ask = rng.choice(asks)
-                train_eps.append(f"# ASK: {ask}\n# TRY:\n{bad}\n# ERR: {err_name}\n# FIX:\n{fix}\n# OUT: {out}\n# RC: 0\n")
+                train_eps.append(f"# ASK: {ask}\n# TRY:\n{bad}\n# ERR: {err_name}\n# FIX:\n{fix}\n# OUT: {out}\n# RC: 0\n# SAY: {say}\n")
             continue
 
         out, rc, _ = run_py_verified(code)
         assert rc == 0 and out == expected
-        if is_eval and eval_ask not in seen_eval and len(eval_prompts) < 45:
+        say = f"計算完成，結果為 {out}。"
+        if is_eval and eval_ask not in seen_eval and len(eval_prompts) < 35:
             seen_eval.add(eval_ask)
             eval_prompts.append({
-                "prompt": f"# ASK: {eval_ask}\n# CODE:\n",
+                "prompt": f"# ASK: {eval_ask}\n",
+                "expected_channel": "# CODE:\n",
                 "expected": expected,
                 "kind": "zh_py_solve",
             })
         else:
             ask = rng.choice(asks)
-            train_eps.append(f"# ASK: {ask}\n# CODE:\n{code}\n# OUT: {out}\n# RC: 0\n")
+            train_eps.append(f"# ASK: {ask}\n# CODE:\n{code}\n# OUT: {out}\n# RC: 0\n# SAY: {say}\n")
 
     return train_eps, eval_prompts
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build Bilingual-Input / Code-Only-Output Corpus")
+    parser = argparse.ArgumentParser(description="Build Dual-Channel Bilingual Corpus")
     parser.add_argument("--out-dir", default="/tmp/spes_code_lm")
-    parser.add_argument("--py-count", type=int, default=8000)
+    parser.add_argument("--py-count", type=int, default=7200)
     parser.add_argument("--sh-count", type=int, default=2000)
+    parser.add_argument("--clarify-count", type=int, default=1800)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -233,17 +309,18 @@ def main():
 
     sh_eps, sh_eval = build_zh_shell_episodes(sh_term, rng, count=args.sh_count)
     py_eps, py_eval = build_zh_python_episodes(rng, count=args.py_count)
+    cl_eps, cl_eval = build_clarify_episodes(rng, count=args.clarify_count)
 
-    all_eps = sh_eps + py_eps
+    all_eps = sh_eps + py_eps + cl_eps
     rng.shuffle(all_eps)
-    eval_prompts = py_eval + sh_eval
+    eval_prompts = py_eval + sh_eval + cl_eval
 
-    corpus_path = os.path.join(args.out_dir, "corpus_zh2code.txt")
+    corpus_path = os.path.join(args.out_dir, "corpus_dual.txt")
     with open(corpus_path, "w", encoding="utf-8") as f:
         for ep in all_eps:
             f.write(ep + "<SEP>\n")
 
-    eval_path = os.path.join(args.out_dir, "eval_zh2code.json")
+    eval_path = os.path.join(args.out_dir, "eval_dual.json")
     with open(eval_path, "w", encoding="utf-8") as f:
         json.dump(eval_prompts, f, indent=2, ensure_ascii=False)
 
@@ -252,6 +329,7 @@ def main():
     stats = {
         "shell_episodes": len(sh_eps),
         "python_episodes": len(py_eps),
+        "clarify_episodes": len(cl_eps),
         "total_training_episodes": len(all_eps),
         "eval_prompts": len(eval_prompts),
         "corpus_chars": len(raw_text),

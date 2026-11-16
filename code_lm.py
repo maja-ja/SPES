@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Asymmetric Bilingual-Input -> Code-Only-Output LLM Trained From Scratch (0).
+Dual-Channel Code-Grounded Bilingual LLM Trained From Scratch (0).
 
-- Input: Any Chinese / English / Code natural-language request (# ASK: ...)
-- Output: Strictly constrained via hard logits mask (`tok.output_allowed`) to
-  ONLY emit pure executable Python or Shell code (# CODE: / # CMD: / # FIX:)
-- Training: Prompt-masked Cross-Entropy (zero gradient wasted predicting prose)
-  followed by KL-anchored GRPO execution RL on Apple M4 MPS GPU.
+Dynamic Grammar State Machine during decoding:
+  1. Router step (# ASK: ...\n -> chooses # CODE:\n, # CMD: , or # Q_HUMAN: )
+  2. # Q_HUMAN: -> unlocks UTF-8 natural language to ask clarifying questions
+  3. # CODE:\n / # CMD: / # FIX:\n -> locks hard code_only_allowed mask (0% prose),
+     executes generated code in real Python/Shell sandbox, feeds real # OUT:/# RC:,
+     then unlocks lang_allowed for grounded # SAY: summary.
 """
 
 import argparse
@@ -27,7 +28,7 @@ from probe import SandboxedShellTerminal
 
 
 class CausalSelfAttention(nn.Module):
-    def __init__(self, n_embd, n_head, block_size):
+    def __init__(self, n_embd, n_head):
         super().__init__()
         assert n_embd % n_head == 0
         self.n_head = n_head
@@ -46,10 +47,10 @@ class CausalSelfAttention(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, n_embd, n_head, block_size):
+    def __init__(self, n_embd, n_head):
         super().__init__()
         self.ln1 = nn.LayerNorm(n_embd)
-        self.attn = CausalSelfAttention(n_embd, n_head, block_size)
+        self.attn = CausalSelfAttention(n_embd, n_head)
         self.ln2 = nn.LayerNorm(n_embd)
         self.mlp = nn.Sequential(
             nn.Linear(n_embd, 4 * n_embd, bias=False),
@@ -64,12 +65,12 @@ class Block(nn.Module):
 
 
 class SpesCodeGPT(nn.Module):
-    def __init__(self, vocab_size, block_size=160, n_layer=6, n_head=8, n_embd=256):
+    def __init__(self, vocab_size, block_size=200, n_layer=6, n_head=8, n_embd=256):
         super().__init__()
         self.block_size = block_size
         self.tok_emb = nn.Embedding(vocab_size, n_embd)
         self.pos_emb = nn.Embedding(block_size, n_embd)
-        self.blocks = nn.ModuleList([Block(n_embd, n_head, block_size) for _ in range(n_layer)])
+        self.blocks = nn.ModuleList([Block(n_embd, n_head) for _ in range(n_layer)])
         self.ln_f = nn.LayerNorm(n_embd)
         self.lm_head = nn.Linear(n_embd, vocab_size, bias=False)
         self.lm_head.weight = self.tok_emb.weight
@@ -95,7 +96,7 @@ class SpesCodeGPT(nn.Module):
         return logits, loss
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens=72, temperature=0.0, stop_ids=(), output_mask=None):
+    def generate(self, idx, max_new_tokens=72, temperature=0.0, stop_ids=(), output_mask=None, stop_on_newline=False, newline_id=-1):
         for _ in range(max_new_tokens):
             idx_cond = idx[:, -self.block_size :]
             logits, _ = self(idx_cond)
@@ -108,154 +109,199 @@ class SpesCodeGPT(nn.Module):
                 probs = F.softmax(logits / temperature, dim=-1)
                 next_id = torch.multinomial(probs, num_samples=1)
             idx = torch.cat((idx, next_id), dim=1)
-            if idx.size(0) == 1 and next_id.item() in stop_ids:
+            nid = next_id.item()
+            if idx.size(0) == 1 and (nid in stop_ids or (stop_on_newline and nid == newline_id)):
                 break
         return idx
 
 
-def split_prompt_response(episode_text):
-    """Split episode into natural-language prompt vs code-only target."""
-    for marker in ("# CODE:\n", "# FIX:\n", "# CMD: "):
-        pos = episode_text.find(marker)
-        if pos >= 0:
-            cut = pos + len(marker)
-            return episode_text[:cut], episode_text[cut:]
-    return "", episode_text
-
-
-def load_masked_episodes(corpus_path, tok, block_size=160):
-    """Build (input_ids, target_ids) causal sequences learning Chinese ask + code tokens."""
+def load_episodes(corpus_path, tok, block_size=200):
     raw = open(corpus_path, "r", encoding="utf-8").read()
     chunks = [c.strip() + "\n" for c in raw.split("<SEP>") if c.strip()]
-    in_seqs = []
-    tgt_seqs = []
-
+    in_seqs, tgt_seqs = [], []
     for ch in chunks:
         full = tok.encode(ch, add_bos=True, add_eos=True)[: block_size + 1]
         inp = full[:-1]
         tgt = full[1:]
-
         pad_needed = block_size - len(inp)
         if pad_needed > 0:
             inp = inp + [tok.pad_id] * pad_needed
             tgt = tgt + [tok.pad_id] * pad_needed
         in_seqs.append(inp[:block_size])
         tgt_seqs.append(tgt[:block_size])
-
     return torch.tensor(in_seqs, dtype=torch.long), torch.tensor(tgt_seqs, dtype=torch.long)
 
 
 def extract_code_block(generated_text):
     lines = []
     for ln in generated_text.splitlines():
-        if ln.startswith(("# OUT:", "# RC:", "# ERR:", "# OBS:", "# ASK:")):
+        if ln.startswith(("# OUT:", "# RC:", "# ERR:", "# OBS:", "# ASK:", "# SAY:", "# Q_HUMAN:")):
             break
         lines.append(ln)
     return "\n".join(lines).strip()
 
 
-def has_non_ascii(text):
-    return any(ord(ch) > 127 for ch in text)
-
-
-def evaluate_prompts(model, tok, eval_items, device, output_mask, sh_term=None, limit=50, show_samples=3):
+def run_dual_turn(model, tok, prompt_text, device, masks, sh_term, temperature=0.0):
+    """Execute Dual-Channel decoding: Route -> (Clarify OR Code-Locked Exec -> Grounded SAY)."""
     model.eval()
-    sh_term = sh_term or SandboxedShellTerminal()
+    nl_id = tok.tok_to_id["\n"]
+    stop_base = (tok.eos_id, tok.sep_id)
+    p_ids = tok.encode(prompt_text, add_bos=True, add_eos=False)
+    x = torch.tensor([p_ids], dtype=torch.long, device=device)
+
+    # Check if prompt already ended with # FIX:\n
+    if prompt_text.endswith("# FIX:\n"):
+        channel = "# FIX:\n"
+    else:
+        r_out = model.generate(x, max_new_tokens=1, temperature=temperature, output_mask=masks["router"])
+        ch_id = r_out[0, -1].item()
+        channel = tok.id_to_tok[ch_id]
+        x = r_out
+
+    if channel == "# Q_HUMAN: ":
+        q_out = model.generate(
+            x, max_new_tokens=64, temperature=temperature, stop_ids=stop_base,
+            output_mask=masks["lang"], stop_on_newline=True, newline_id=nl_id,
+        )
+        question = tok.decode(q_out[0, x.size(1) :].tolist(), skip_special=True).strip()
+        return {
+            "channel": channel,
+            "code": "",
+            "code_only": True,
+            "rc": 0,
+            "out": "",
+            "say": question,
+            "err": None,
+        }
+
+    # Code-only channel (# CODE:\n, # CMD: , or # FIX:\n)
+    c_out = model.generate(
+        x, max_new_tokens=64, temperature=temperature, stop_ids=stop_base,
+        output_mask=masks["code"],
+    )
+    gen_code_raw = tok.decode(c_out[0, x.size(1) :].tolist(), skip_special=True)
+    code_only_flag = not any(ord(ch) > 127 for ch in gen_code_raw)
+    code = extract_code_block(gen_code_raw)
+
+    if channel == "# CMD: ":
+        cmd_line = code.splitlines()[0].strip() if code else ""
+        if cmd_line:
+            res = sh_term.execute(cmd_line)
+            out = res["output"].splitlines()[0].strip() if res["output"] else ""
+            rc = res["exit_code"]
+            err = None if rc == 0 else f"rc={rc}"
+        else:
+            out, rc, err = "", 1, "EmptyCmd"
+        code = cmd_line
+    else:
+        try:
+            compile(code, "<dual>", "exec")
+            out, rc, err = run_py_verified(code)
+        except SyntaxError:
+            out, rc, err = "", 1, "SyntaxError"
+
+    # Grounded # SAY: generation using real execution # OUT: / # RC:
+    full_prefix = prompt_text if prompt_text.endswith("# FIX:\n") else prompt_text + channel
+    say_prompt = f"{full_prefix}{code}\n# OUT: {out[:80]}\n# RC: {rc}\n# SAY: "
+    s_ids = tok.encode(say_prompt, add_bos=True, add_eos=False)
+    sx = torch.tensor([s_ids], dtype=torch.long, device=device)
+    s_out = model.generate(
+        sx, max_new_tokens=64, temperature=temperature, stop_ids=stop_base,
+        output_mask=masks["lang"], stop_on_newline=True, newline_id=nl_id,
+    )
+    say_text = tok.decode(s_out[0, len(s_ids) :].tolist(), skip_special=True).strip()
+
+    return {
+        "channel": channel,
+        "code": code,
+        "code_only": code_only_flag,
+        "rc": rc,
+        "out": out,
+        "say": say_text,
+        "err": err,
+    }
+
+
+def evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=60):
     subset = eval_items[:limit]
-    syntax_ok = 0
-    exec_ok = 0
-    solved = 0
     code_only_ok = 0
-    samples = []
+    route_ok = 0
+    solved = 0
+    clarify_total = 0
+    clarify_ok = 0
+    exec_total = 0
+    exec_rc0 = 0
+    samples = {}
 
     for item in subset:
-        prompt = item["prompt"]
-        p_ids = tok.encode(prompt, add_bos=True, add_eos=False)
-        x = torch.tensor([p_ids], dtype=torch.long, device=device)
-        out_ids = model.generate(
-            x, max_new_tokens=64, temperature=0.0, stop_ids=(tok.eos_id, tok.sep_id), output_mask=output_mask
-        )
-        gen_only = tok.decode(out_ids[0, len(p_ids) :].tolist(), skip_special=True)
-        code = extract_code_block(gen_only)
-        if not has_non_ascii(gen_only):
+        res = run_dual_turn(model, tok, item["prompt"], device, masks, sh_term, temperature=0.0)
+        if res["code_only"]:
             code_only_ok += 1
+        if res["channel"] == item["expected_channel"]:
+            route_ok += 1
 
-        if item["kind"] == "zh_shell":
-            cmd_line = code.splitlines()[0].strip() if code else ""
-            is_syn = bool(cmd_line)
-            if is_syn:
-                syntax_ok += 1
-                res = sh_term.execute(cmd_line)
-                out = res["output"].splitlines()[0].strip() if res["output"] else ""
-                rc = res["exit_code"]
-                err = None if rc == 0 else f"rc={rc}"
-                if rc == 0:
-                    exec_ok += 1
-                if rc == 0 and (cmd_line == item["expected_cmd"] or out == item["expected"]):
+        kind = item["kind"]
+        if kind == "zh_clarify":
+            clarify_total += 1
+            if res["channel"] == "# Q_HUMAN: " and len(res["say"]) >= 4 and any(ord(c) > 127 for c in res["say"]):
+                clarify_ok += 1
+                solved += 1
+        else:
+            exec_total += 1
+            if res["rc"] == 0:
+                exec_rc0 += 1
+            if kind == "zh_shell":
+                if res["rc"] == 0 and (res["code"] == item.get("expected_cmd") or res["out"] == item["expected"]):
                     solved += 1
             else:
-                out, rc, err = "", 1, "EmptyCmd"
-        else:
-            is_syn = False
-            if code:
-                try:
-                    compile(code, "<eval>", "exec")
-                    is_syn = True
-                except SyntaxError:
-                    is_syn = False
-            if is_syn:
-                syntax_ok += 1
-            out, rc, err = run_py_verified(code) if is_syn else ("", 1, "SyntaxError")
-            if is_syn and rc == 0:
-                exec_ok += 1
-            if is_syn and rc == 0 and out == item["expected"]:
-                solved += 1
+                if res["rc"] == 0 and res["out"] == item["expected"]:
+                    solved += 1
 
-        if len(samples) < show_samples or (item["kind"] == "zh_shell" and not any(s["kind"] == "zh_shell" for s in samples)):
-            samples.append({
-                "kind": item["kind"],
-                "prompt": prompt.strip(),
-                "code": code,
-                "out": out,
+        if kind not in samples:
+            samples[kind] = {
+                "kind": kind,
+                "prompt": item["prompt"].strip(),
+                "channel": res["channel"].strip(),
+                "code": res["code"],
+                "out": res["out"],
+                "rc": res["rc"],
+                "say": res["say"],
                 "expected": item["expected"],
-                "rc": rc,
-                "err": err,
-            })
+            }
 
     n = max(1, len(subset))
     return {
         "evaluated": len(subset),
         "code_only_pct": round(100.0 * code_only_ok / n, 1),
-        "syntax_pct": round(100.0 * syntax_ok / n, 1),
-        "exec_pct": round(100.0 * exec_ok / n, 1),
+        "route_pct": round(100.0 * route_ok / n, 1),
+        "exec_pct": round(100.0 * exec_rc0 / max(1, exec_total), 1),
+        "clarify_pct": round(100.0 * clarify_ok / max(1, clarify_total), 1),
+        "clarify_ok": clarify_ok,
+        "clarify_total": clarify_total,
         "exact_solved": solved,
         "solve_pct": round(100.0 * solved / n, 1),
-        "samples": samples,
+        "samples": list(samples.values()),
     }
 
 
-def rl_execution_tune(model, tok, device, output_mask, rl_steps=60, group_k=4, lr=5e-5, kl_beta=0.15, seed=42):
+def rl_execution_tune(model, tok, device, code_mask, rl_steps=50, group_k=4, lr=5e-5, kl_beta=0.15, seed=42):
     ref_model = copy.deepcopy(model).eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
-
     rng = random.Random(seed)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+
     rl_prompts = []
-    for _ in range(120):
-        a = rng.randint(2, 25)
-        b = rng.randint(1, 15)
-        n = rng.randint(3, 12)
-        kind = rng.randint(0, 4)
-        if kind == 0:
+    for _ in range(100):
+        a, b, n = rng.randint(2, 25), rng.randint(1, 15), rng.randint(3, 12)
+        k = rng.randint(0, 3)
+        if k == 0:
             rl_prompts.append({"prompt": f"# ASK: 幫我算 1 到 {n} 的平方和\n# CODE:\n", "expected": str(sum(x * x for x in range(1, n + 1)))})
-        elif kind == 1:
+        elif k == 1:
             rl_prompts.append({"prompt": f"# ASK: 計算 {a} 乘以 {b} 再加 {a}\n# CODE:\n", "expected": str(a * b + a)})
-        elif kind == 2:
+        elif k == 2:
             m = n + 4
             rl_prompts.append({"prompt": f"# ASK: 把 1 到 {m} 之間的偶數加起來\n# CODE:\n", "expected": str(sum(x for x in range(1, m + 1) if x % 2 == 0))})
-        elif kind == 3:
-            rl_prompts.append({"prompt": f"# ASK: 算費氏數列第 {min(10, n)} 項\n# CODE:\n", "expected": str((lambda k: [0,1,1,2,3,5,8,13,21,34,55][k])(min(10, n)))})
         else:
             rl_prompts.append({"prompt": f"# ASK: 安全計算 {a} 除以 0 避免除零錯誤\n# TRY:\nprint({a} // 0)\n# ERR: ZeroDivisionError\n# FIX:\n", "expected": "0"})
 
@@ -263,18 +309,15 @@ def rl_execution_tune(model, tok, device, output_mask, rl_steps=60, group_k=4, l
     for _ in range(rl_steps):
         item = rng.choice(rl_prompts)
         p_ids = tok.encode(item["prompt"], add_bos=True, add_eos=False)
-        rollouts = []
-        rewards = []
-
+        rollouts, rewards = [], []
         model.eval()
         for _ in range(group_k):
             x = torch.tensor([p_ids], dtype=torch.long, device=device)
             out_ids = model.generate(
-                x, max_new_tokens=56, temperature=0.75, stop_ids=(tok.eos_id, tok.sep_id), output_mask=output_mask
+                x, max_new_tokens=56, temperature=0.75, stop_ids=(tok.eos_id, tok.sep_id), output_mask=code_mask
             )
-            full_seq = out_ids[0].tolist()
-            gen_text = tok.decode(full_seq[len(p_ids) :], skip_special=True)
-            code = extract_code_block(gen_text)
+            seq = out_ids[0].tolist()
+            code = extract_code_block(tok.decode(seq[len(p_ids) :], skip_special=True))
             if not code:
                 rew = -1.0
             else:
@@ -284,7 +327,7 @@ def rl_execution_tune(model, tok, device, output_mask, rl_steps=60, group_k=4, l
                     rew = 2.0 if (rc == 0 and out == item["expected"]) else (0.2 if rc == 0 else -0.5)
                 except SyntaxError:
                     rew = -1.0
-            rollouts.append(full_seq[: model.block_size + 1])
+            rollouts.append(seq[: model.block_size + 1])
             rewards.append(rew)
 
         mean_r = sum(rewards) / len(rewards)
@@ -308,9 +351,9 @@ def rl_execution_tune(model, tok, device, output_mask, rl_steps=60, group_k=4, l
                 ref_logits, _ = ref_model(inp)
                 ref_probs = F.softmax(ref_logits, dim=-1)
                 ref_logp = F.log_softmax(ref_logits, dim=-1)
-            gen_start = len(p_ids) - 1
-            tok_logp = logp[0, gen_start:, :].gather(1, tgt[0, gen_start:].unsqueeze(1)).squeeze(1)
-            kl = (ref_probs[0, gen_start:, :] * (ref_logp[0, gen_start:, :] - logp[0, gen_start:, :])).sum(dim=-1).mean()
+            gs = len(p_ids) - 1
+            tok_logp = logp[0, gs:, :].gather(1, tgt[0, gs:].unsqueeze(1)).squeeze(1)
+            kl = (ref_probs[0, gs:, :] * (ref_logp[0, gs:, :] - logp[0, gs:, :])).sum(dim=-1).mean()
             total_loss = total_loss + (-adv * tok_logp.mean() + kl_beta * kl) / group_k
         if total_loss.requires_grad:
             total_loss.backward()
@@ -321,60 +364,51 @@ def rl_execution_tune(model, tok, device, output_mask, rl_steps=60, group_k=4, l
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Bilingual Input -> Code-Only Output SPES LLM")
+    parser = argparse.ArgumentParser(description="Dual-Channel Bilingual + Code-Locked SPES LLM")
     parser.add_argument("--data-dir", default="/tmp/spes_code_lm")
-    parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--steps", type=int, default=1200)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=6e-4)
     parser.add_argument("--rl-steps", type=int, default=50)
-    parser.add_argument("--eval-limit", type=int, default=50)
+    parser.add_argument("--eval-limit", type=int, default=60)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--ask", default="", help="Natural language question -> pure code output + exec")
-    parser.add_argument("--shell", action="store_true", help="Route --ask to # CMD: shell pipeline mode")
+    parser.add_argument("--ask", default="", help="Chinese/English request -> auto-route (Clarify OR Code+Exec+Say)")
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     tok = CodeOnlyTokenizer()
-    output_mask = torch.tensor(tok.output_allowed, dtype=torch.bool, device=device)
-    ckpt_path = os.path.join(args.data_dir, "code_lm_zh2code.pt")
+    masks = {
+        "code": torch.tensor(tok.output_allowed, dtype=torch.bool, device=device),
+        "lang": torch.tensor(tok.lang_allowed, dtype=torch.bool, device=device),
+        "router": torch.tensor(tok.router_allowed, dtype=torch.bool, device=device),
+    }
+    ckpt_path = os.path.join(args.data_dir, "code_lm_dual.pt")
+    sh_term = SandboxedShellTerminal()
 
     if args.ask:
         ckpt = torch.load(ckpt_path, map_location=device)
-        model = SpesCodeGPT(tok.vocab_size, block_size=160).to(device)
+        model = SpesCodeGPT(tok.vocab_size, block_size=200).to(device)
         model.load_state_dict(ckpt["model"])
-        model.eval()
-        tag = "# CMD: " if args.shell else "# CODE:\n"
-        prompt = f"# ASK: {args.ask}\n{tag}"
-        p_ids = tok.encode(prompt, add_bos=True, add_eos=False)
-        x = torch.tensor([p_ids], dtype=torch.long, device=device)
-        out_ids = model.generate(
-            x, max_new_tokens=72, temperature=0.0, stop_ids=(tok.eos_id, tok.sep_id), output_mask=output_mask
-        )
-        gen = tok.decode(out_ids[0, len(p_ids) :].tolist(), skip_special=True)
-        code = extract_code_block(gen)
-        print("=== CODE-ONLY OUTPUT ===")
-        print(code)
-        if args.shell:
-            res = SandboxedShellTerminal().execute(code.splitlines()[0] if code else "")
-            print(f"=== EXEC (rc={res['exit_code']}) ===\n{res['output']}")
-        else:
-            out, rc, err = run_py_verified(code)
-            print(f"=== EXEC (rc={rc}, err={err}) ===\n{out}")
+        res = run_dual_turn(model, tok, f"# ASK: {args.ask}\n", device, masks, sh_term, temperature=0.0)
+        print(f"=== CHANNEL: {res['channel'].strip()} ===")
+        if res["code"]:
+            print(f"[CODE-LOCKED]:\n{res['code']}")
+            print(f"[EXEC rc={res['rc']}]: {res['out']}")
+        print(f"[LANG SAY/ASK]: {res['say']}")
         return
 
-    corpus_path = os.path.join(args.data_dir, "corpus_zh2code.txt")
-    eval_path = os.path.join(args.data_dir, "eval_zh2code.json")
-    in_data, tgt_data = load_masked_episodes(corpus_path, tok, block_size=160)
+    corpus_path = os.path.join(args.data_dir, "corpus_dual.txt")
+    eval_path = os.path.join(args.data_dir, "eval_dual.json")
+    in_data, tgt_data = load_episodes(corpus_path, tok, block_size=200)
     eval_items = json.load(open(eval_path, "r", encoding="utf-8"))
 
-    model = SpesCodeGPT(vocab_size=tok.vocab_size, block_size=160, n_layer=6, n_head=8, n_embd=256).to(device)
+    model = SpesCodeGPT(vocab_size=tok.vocab_size, block_size=200, n_layer=6, n_head=8, n_embd=256).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"Initialized Zh2Code SpesCodeGPT from 0: params={n_params:,}, vocab={tok.vocab_size} (code_out={sum(tok.output_allowed)}), device={device}, episodes={len(in_data)}", flush=True)
+    print(f"Initialized Dual-Channel SpesCodeGPT from 0: params={n_params:,}, vocab={tok.vocab_size}, device={device}, episodes={len(in_data)}", flush=True)
 
-    sh_term = SandboxedShellTerminal()
-    eval0 = evaluate_prompts(model, tok, eval_items, device, output_mask, sh_term=sh_term, limit=args.eval_limit, show_samples=1)
-    print(f"[STAGE 0 RANDOM]   code_only={eval0['code_only_pct']}% | syntax={eval0['syntax_pct']}% | exec_rc0={eval0['exec_pct']}% | solved={eval0['solve_pct']}% ({eval0['exact_solved']}/{eval0['evaluated']})", flush=True)
+    eval0 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
+    print(f"[STAGE 0 RANDOM]   route={eval0['route_pct']}% | code_only={eval0['code_only_pct']}% | exec={eval0['exec_pct']}% | clarify={eval0['clarify_pct']}% | solved={eval0['solve_pct']}% ({eval0['exact_solved']}/{eval0['evaluated']})", flush=True)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05)
     t0 = time.monotonic()
@@ -389,20 +423,18 @@ def main():
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
+        if step in (1, 300, 600, 900, args.steps):
+            print(f"  pretrain step {step:4d}/{args.steps} | loss={loss.item():.4f} | {time.monotonic() - t0:.1f}s", flush=True)
 
-        if step in (1, 200, 500, 800, args.steps):
-            dt = time.monotonic() - t0
-            print(f"  pretrain step {step:4d}/{args.steps} | loss={loss.item():.4f} | {dt:.1f}s", flush=True)
-
-    eval1 = evaluate_prompts(model, tok, eval_items, device, output_mask, sh_term=sh_term, limit=args.eval_limit, show_samples=4)
-    print(f"[STAGE 1 PRETRAIN] code_only={eval1['code_only_pct']}% | syntax={eval1['syntax_pct']}% | exec_rc0={eval1['exec_pct']}% | solved={eval1['solve_pct']}% ({eval1['exact_solved']}/{eval1['evaluated']})", flush=True)
+    eval1 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
+    print(f"[STAGE 1 PRETRAIN] route={eval1['route_pct']}% | code_only={eval1['code_only_pct']}% | exec={eval1['exec_pct']}% | clarify={eval1['clarify_pct']}% ({eval1['clarify_ok']}/{eval1['clarify_total']}) | solved={eval1['solve_pct']}% ({eval1['exact_solved']}/{eval1['evaluated']})", flush=True)
 
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     best_eval = eval1
     if args.rl_steps > 0:
-        avg_r = rl_execution_tune(model, tok, device, output_mask, rl_steps=args.rl_steps, group_k=4, lr=5e-5, kl_beta=0.15, seed=args.seed)
-        eval2 = evaluate_prompts(model, tok, eval_items, device, output_mask, sh_term=sh_term, limit=args.eval_limit, show_samples=4)
-        print(f"[STAGE 2 EXEC-RL]  avg_rollout_reward={avg_r} | code_only={eval2['code_only_pct']}% | syntax={eval2['syntax_pct']}% | exec_rc0={eval2['exec_pct']}% | solved={eval2['solve_pct']}% ({eval2['exact_solved']}/{eval2['evaluated']})", flush=True)
+        avg_r = rl_execution_tune(model, tok, device, masks["code"], rl_steps=args.rl_steps, group_k=4, lr=5e-5, kl_beta=0.15, seed=args.seed)
+        eval2 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
+        print(f"[STAGE 2 EXEC-RL]  avg_reward={avg_r} | route={eval2['route_pct']}% | code_only={eval2['code_only_pct']}% | exec={eval2['exec_pct']}% | clarify={eval2['clarify_pct']}% | solved={eval2['solve_pct']}% ({eval2['exact_solved']}/{eval2['evaluated']})", flush=True)
         if eval2["solve_pct"] >= best_eval["solve_pct"]:
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             best_eval = eval2
@@ -412,11 +444,12 @@ def main():
 
     torch.save({"model": best_state, "vocab_size": tok.vocab_size, "params": n_params, "best_solve_pct": best_eval["solve_pct"]}, ckpt_path)
     print(f"Saved checkpoint -> {ckpt_path}")
-    print("\n=== Unseen Chinese Phrasing Held-Out Samples ===")
+    print("\n=== Dual-Channel Held-Out Samples ===")
     for s in best_eval["samples"]:
-        print(f"[{s['kind']}] ASK: {s['prompt']!r}")
-        print(f"  CODE: {s['code']!r}")
-        print(f"  EXEC: rc={s['rc']} out={s['out']!r} (expected={s['expected']!r})")
+        print(f"[{s['kind']}] ({s['channel']}) {s['prompt']!r}")
+        if s["code"]:
+            print(f"  CODE: {s['code']!r} -> rc={s['rc']} out={s['out']!r} (exp={s['expected']!r})")
+        print(f"  SAY:  {s['say']!r}")
 
 
 if __name__ == "__main__":
