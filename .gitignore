@@ -5,3 +5,9 @@ tone
 
 # macOS system files
 .DS_Store
+
+# Python virtualenv & model checkpoints
+.venv/
+__pycache__/
+*.pyc
+*.pt
