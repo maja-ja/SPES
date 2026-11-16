@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -113,6 +114,7 @@ class BlackboxOsTerminal:
         self.img_path = img_path
         self.proc = None
         self.respawns = 0
+        self.io_lock = threading.Lock()
         self.spawn()
 
     def spawn(self):
@@ -162,38 +164,39 @@ class BlackboxOsTerminal:
         return text.strip("\r\n"), exited
 
     def execute(self, cmd):
-        t0 = time.monotonic()
-        if not self.proc or self.proc.poll() is not None:
-            self.spawn()
-            self.respawns += 1
-        try:
-            self.proc.stdin.write((cmd + "\n").encode("utf-8", errors="ignore"))
-            self.proc.stdin.flush()
-        except Exception:
-            self.spawn()
-            self.respawns += 1
-            return {"output": "<PIPE_RESET>", "exit_code": -1, "exited": True, "latency_ms": 0.0}
-
-        out, exited = self._read_until_prompt(timeout=0.35)
-        # Strip terminal local echo of the submitted command line if present
-        lines = out.splitlines()
-        if lines and lines[0].strip() == cmd.strip():
-            out = "\n".join(lines[1:]).strip("\r\n")
-        exit_code = 0
-        if exited:
+        with self.io_lock:
+            t0 = time.monotonic()
+            if not self.proc or self.proc.poll() is not None:
+                self.spawn()
+                self.respawns += 1
             try:
-                exit_code = self.proc.wait(timeout=0.5)
+                self.proc.stdin.write((cmd + "\n").encode("utf-8", errors="ignore"))
+                self.proc.stdin.flush()
             except Exception:
-                exit_code = -1
-            self.spawn()
-            self.respawns += 1
-        dt = (time.monotonic() - t0) * 1000.0
-        return {
-            "output": out,
-            "exit_code": exit_code,
-            "exited": exited,
-            "latency_ms": round(dt, 2),
-        }
+                self.spawn()
+                self.respawns += 1
+                return {"output": "<PIPE_RESET>", "exit_code": -1, "exited": True, "latency_ms": 0.0}
+
+            out, exited = self._read_until_prompt(timeout=0.35)
+            # Strip terminal local echo of the submitted command line if present
+            lines = out.splitlines()
+            if lines and lines[0].strip() == cmd.strip():
+                out = "\n".join(lines[1:]).strip("\r\n")
+            exit_code = 0
+            if exited:
+                try:
+                    exit_code = self.proc.wait(timeout=0.5)
+                except Exception:
+                    exit_code = -1
+                self.spawn()
+                self.respawns += 1
+            dt = (time.monotonic() - t0) * 1000.0
+            return {
+                "output": out,
+                "exit_code": exit_code,
+                "exited": exited,
+                "latency_ms": round(dt, 2),
+            }
 
     def close(self):
         if self.proc and self.proc.poll() is None:
@@ -324,6 +327,14 @@ class SpesProbeEngine:
 
         self.capabilities = {"os": {}, "shell": {}}
         self.history = deque(maxlen=150)
+        self.dialogue = deque(maxlen=80)
+        self.chords = deque(maxlen=60)
+        self.round_count = 0
+        self.sft_records = []
+        self.dpo_records = []
+        self.good_pool = {"os": deque(maxlen=30), "shell": deque(maxlen=30)}
+        self.failed_pool = {"os": deque(maxlen=30), "shell": deque(maxlen=30)}
+        self.executor = ThreadPoolExecutor(max_workers=4)
 
     def _pick_target(self):
         if self.target_mode == "os":
@@ -410,125 +421,274 @@ class SpesProbeEngine:
             cand = b
         return cand, "shell_flag_mutate"
 
+    def _pick_action_locked(self, custom_target=None, custom_cmd=None, slot_idx=0):
+        if custom_target:
+            target = custom_target
+        elif self.target_mode in ("os", "shell"):
+            target = self.target_mode
+        else:
+            target = "os" if (self.step_count + slot_idx) % 2 == 0 else "shell"
+
+        if custom_cmd is not None:
+            return target, custom_cmd, "manual_inject"
+        if target == "os":
+            cmd, strategy = self._next_os_cmd()
+        else:
+            cmd, strategy = self._next_shell_cmd()
+        return target, cmd, strategy
+
+    def _evaluate_action_locked(self, target, cmd, strategy, res):
+        self.step_count += 1
+        out = res["output"]
+        tmpl = normalize_template(out)
+        thash = hashlib.sha1(tmpl.encode("utf-8")).hexdigest()[:12]
+        tkey = (target, thash)
+        is_novel = tkey not in self.seen_templates
+        if is_novel:
+            self.seen_templates[tkey] = {"first_cmd": cmd, "count": 1, "template": tmpl}
+        else:
+            self.seen_templates[tkey]["count"] += 1
+
+        ckey = (target, cmd)
+        prev_outs = self.exact_cache.setdefault(ckey, [])
+        is_dynamic = bool(prev_outs and prev_outs[-1] != out)
+        if len(prev_outs) < 5:
+            prev_outs.append(out)
+
+        toks, flags, arg_cmds = extract_tokens_from_output(out, is_shell=(target == "shell"))
+        learned = []
+
+        if target == "os":
+            self.os_tried.add(cmd)
+            for ac in arg_cmds:
+                if ac not in self.os_arg_cmds:
+                    self.os_arg_cmds.add(ac)
+                    self.os_queue.append(f"{ac} hello_spes")
+            for t in toks:
+                if t not in self.os_discovered_tokens:
+                    self.os_discovered_tokens.append(t)
+                    learned.append(t)
+                    if t not in self.os_tried:
+                        self.os_queue.append(t)
+            base_cmd = cmd.split()[0]
+            is_err = ("Unknown command" in out) or (not out and not res["exited"])
+            if not is_err:
+                kind = "halt/exit" if res["exited"] else ("dynamic_state" if is_dynamic else ("stream_ansi" if "<ANSI>" in tmpl else "command"))
+                self.capabilities["os"][base_cmd] = {
+                    "cmd": cmd,
+                    "kind": kind,
+                    "sample": out[:180],
+                    "hits": self.capabilities["os"].get(base_cmd, {}).get("hits", 0) + 1,
+                }
+        else:
+            self.shell_tried.add(cmd)
+            base_bin = cmd.split("|")[0].strip().split()[0]
+            if base_bin in self.shell_flags:
+                for fl in flags[:6]:
+                    if fl not in self.shell_flags[base_bin]:
+                        self.shell_flags[base_bin].append(fl)
+                        learned.append(fl)
+                        cand = f"{base_bin} {fl}"
+                        if cand not in self.shell_tried:
+                            self.shell_queue.append(cand)
+            if res["exit_code"] == 0 and out:
+                if cmd not in self.shell_good_cmds and "|" not in cmd and "--help" not in cmd:
+                    self.shell_good_cmds.append(cmd)
+                entry = self.capabilities["shell"].setdefault(
+                    base_bin, {"flags": [], "working": [], "pipelines": [], "sample": ""}
+                )
+                entry["flags"] = list(self.shell_flags.get(base_bin, []))
+                if "|" in cmd:
+                    if cmd not in entry["pipelines"]:
+                        entry["pipelines"].append(cmd)
+                elif cmd not in entry["working"]:
+                    entry["working"].append(cmd)
+                entry["sample"] = out.splitlines()[0][:140]
+
+        reward = (25 if is_novel else 0) + (15 if is_dynamic else 0) + 5 * len(learned) + (10 if res["exited"] else 0)
+        record = {
+            "step": self.step_count,
+            "target": target,
+            "cmd": cmd,
+            "strategy": strategy,
+            "exit_code": res["exit_code"],
+            "exited": res["exited"],
+            "latency_ms": res["latency_ms"],
+            "novel": is_novel,
+            "dynamic": is_dynamic,
+            "reward": reward,
+            "learned": learned,
+            "template_hash": thash,
+            "output": out[:400],
+        }
+        self.history.appendleft(record)
+        if reward >= 15:
+            self.good_pool[target].append(record)
+        elif reward == 0:
+            self.failed_pool[target].append(record)
+
+        with open(self.trace_path, "a", encoding="utf-8") as tf:
+            tf.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return record
+
     def step(self, custom_target=None, custom_cmd=None):
         with self.lock:
-            target = custom_target or self._pick_target()
-            if custom_cmd is not None:
-                cmd, strategy = custom_cmd, "manual_inject"
-            elif target == "os":
-                cmd, strategy = self._next_os_cmd()
-            else:
-                cmd, strategy = self._next_shell_cmd()
-
-            self.step_count += 1
+            target, cmd, strategy = self._pick_action_locked(custom_target, custom_cmd)
             term = self.os_term if target == "os" else self.shell_term
-            res = term.execute(cmd)
+        res = term.execute(cmd)
+        with self.lock:
+            return self._evaluate_action_locked(target, cmd, strategy, res)
 
-            out = res["output"]
-            tmpl = normalize_template(out)
-            thash = hashlib.sha1(tmpl.encode("utf-8")).hexdigest()[:12]
-            tkey = (target, thash)
-            is_novel = tkey not in self.seen_templates
-            if is_novel:
-                self.seen_templates[tkey] = {"first_cmd": cmd, "count": 1, "template": tmpl}
-            else:
-                self.seen_templates[tkey]["count"] += 1
+    def swarm_round(self, chord_size=3):
+        """S1 + S11 + S21-S23: Dual-Agent dialogue driving concurrent multi-command chord."""
+        with self.lock:
+            self.round_count += 1
+            rid = self.round_count
+            planned = []
+            seen_cmds = set()
+            for idx in range(chord_size):
+                t, cmd, strat = self._pick_action_locked(slot_idx=idx)
+                if (t, cmd) in seen_cmds:
+                    continue
+                seen_cmds.add((t, cmd))
+                planned.append((t, cmd, strat))
 
-            # Detect dynamic state (same command yields different exact output on repeat)
-            ckey = (target, cmd)
-            prev_outs = self.exact_cache.setdefault(ckey, [])
-            is_dynamic = bool(prev_outs and prev_outs[-1] != out)
-            if len(prev_outs) < 5:
-                prev_outs.append(out)
+            known_os = sorted(self.capabilities["os"].keys())
+            known_sh = sorted(self.capabilities["shell"].keys())
+            hyp = (
+                f"已知 OS 指令 {len(known_os)} 個、Shell 工具 {len(known_sh)} 個。"
+                f"本輪併發 {len(planned)} 條試探："
+                + " ‖ ".join(f"[{t}] {c}" for t, c, _ in planned)
+            )
 
-            # Extract newly discovered words / flags from terminal feedback
-            toks, flags, arg_cmds = extract_tokens_from_output(out, is_shell=(target == "shell"))
-            learned = []
+        # Execute all commands in the chord concurrently (S11)
+        t0 = time.monotonic()
+        futures = []
+        for t, cmd, strat in planned:
+            term = self.os_term if t == "os" else self.shell_term
+            futures.append((t, cmd, strat, self.executor.submit(term.execute, cmd)))
+        raw_results = [(t, cmd, strat, fut.result()) for t, cmd, strat, fut in futures]
+        wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
-            if target == "os":
-                self.os_tried.add(cmd)
-                for ac in arg_cmds:
-                    if ac not in self.os_arg_cmds:
-                        self.os_arg_cmds.add(ac)
-                        self.os_queue.append(f"{ac} hello_spes")
-                for t in toks:
-                    if t not in self.os_discovered_tokens:
-                        self.os_discovered_tokens.append(t)
-                        learned.append(t)
-                        if t not in self.os_tried:
-                            self.os_queue.append(t)
-                # Classify command outcome into capability map
-                base_cmd = cmd.split()[0]
-                is_err = ("Unknown command" in out) or (not out and not res["exited"])
-                if not is_err:
-                    kind = "halt/exit" if res["exited"] else ("dynamic_state" if is_dynamic else ("stream_ansi" if "<ANSI>" in tmpl else "command"))
-                    self.capabilities["os"][base_cmd] = {
-                        "cmd": cmd,
-                        "kind": kind,
-                        "sample": out[:180],
-                        "hits": self.capabilities["os"].get(base_cmd, {}).get("hits", 0) + 1,
+        with self.lock:
+            records = [
+                self._evaluate_action_locked(t, cmd, strat, res)
+                for t, cmd, strat, res in raw_results
+            ]
+            active_discoveries = sum(1 for r in records if r["novel"] or r["dynamic"])
+            synergy = 15 if active_discoveries >= 2 else 0
+            total_reward = sum(r["reward"] for r in records) + synergy
+
+            notes = []
+            for r in records:
+                tag = "新發現" if r["novel"] else ("動態變化" if r["dynamic"] else "重複/無效")
+                extra = f" 學到{r['learned']}" if r["learned"] else ""
+                preview = (r["output"].splitlines()[0][:45] if r["output"] else "<empty>")
+                notes.append(f"[{r['target']}] `{r['cmd']}` → {tag}(rc={r['exit_code']}){extra}: {preview}")
+            verdict = (
+                f"併發完成（{wall_ms}ms, 協同獎勵+{synergy}, 總分+{total_reward}）："
+                + "；".join(notes)
+            )
+
+            self.dialogue.appendleft({"round": rid, "speaker": "Agent A (Explorer)", "text": hyp, "chord": [f"{r['target']}:{r['cmd']}" for r in records]})
+            self.dialogue.appendleft({"round": rid, "speaker": "Agent B (Verifier)", "text": verdict, "reward": total_reward})
+            self.chords.appendleft({
+                "round": rid,
+                "wall_ms": wall_ms,
+                "synergy": synergy,
+                "total_reward": total_reward,
+                "items": [
+                    {
+                        "target": r["target"], "cmd": r["cmd"], "rc": r["exit_code"],
+                        "novel": r["novel"], "dynamic": r["dynamic"],
+                        "latency_ms": r["latency_ms"], "learned": r["learned"],
                     }
-            else:
-                self.shell_tried.add(cmd)
-                base_bin = cmd.split("|")[0].strip().split()[0]
-                if base_bin in self.shell_flags:
-                    for fl in flags[:6]:
-                        if fl not in self.shell_flags[base_bin]:
-                            self.shell_flags[base_bin].append(fl)
-                            learned.append(fl)
-                            cand = f"{base_bin} {fl}"
-                            if cand not in self.shell_tried:
-                                self.shell_queue.append(cand)
-                if res["exit_code"] == 0 and out:
-                    if cmd not in self.shell_good_cmds and "|" not in cmd and "--help" not in cmd:
-                        self.shell_good_cmds.append(cmd)
-                    entry = self.capabilities["shell"].setdefault(
-                        base_bin, {"flags": [], "working": [], "pipelines": [], "sample": ""}
-                    )
-                    entry["flags"] = list(self.shell_flags.get(base_bin, []))
-                    if "|" in cmd:
-                        if cmd not in entry["pipelines"]:
-                            entry["pipelines"].append(cmd)
-                    elif cmd not in entry["working"]:
-                        entry["working"].append(cmd)
-                    entry["sample"] = out.splitlines()[0][:140]
+                    for r in records
+                ],
+            })
 
-            reward = (25 if is_novel else 0) + (15 if is_dynamic else 0) + 5 * len(learned) + (10 if res["exited"] else 0)
-            record = {
-                "step": self.step_count,
-                "target": target,
-                "cmd": cmd,
-                "strategy": strategy,
-                "exit_code": res["exit_code"],
-                "exited": res["exited"],
-                "latency_ms": res["latency_ms"],
-                "novel": is_novel,
-                "dynamic": is_dynamic,
-                "reward": reward,
-                "learned": learned,
-                "template_hash": thash,
-                "output": out[:400],
+            # S22: Build SFT Multi-Turn Agent Trajectory for high-signal rounds
+            if total_reward > 0:
+                obs_summary = f"OS已知={known_os}, Shell已驗證={len(known_sh)}"
+                tool_obs = "\n".join(
+                    f"[{r['target']}] $ {r['cmd']} (rc={r['exit_code']}, {r['latency_ms']}ms)\n{r['output'][:220]}"
+                    for r in records
+                )
+                self.sft_records.append({
+                    "messages": [
+                        {"role": "system", "content": "你是自主終端試探 Agent，根據目前環境記憶提出並行指令組合，並依真實輸出更新能力圖譜。"},
+                        {"role": "user", "content": f"目前觀測：{obs_summary}\n請決定下一組並行試探動作。"},
+                        {"role": "assistant", "content": json.dumps({"hypothesis": hyp, "chord": [{"target": r["target"], "cmd": r["cmd"]} for r in records]}, ensure_ascii=False)},
+                        {"role": "user", "content": f"終端機真實回饋：\n{tool_obs}"},
+                        {"role": "assistant", "content": verdict},
+                    ],
+                    "reward": total_reward,
+                    "round": rid,
+                })
+
+            # S23: Build DPO (Chosen vs Rejected) preference pairs from real outcomes
+            for tgt in ("os", "shell"):
+                if self.good_pool[tgt] and self.failed_pool[tgt]:
+                    good = self.good_pool[tgt][-1]
+                    bad = self.failed_pool[tgt][-1]
+                    if good["cmd"] != bad["cmd"]:
+                        self.dpo_records.append({
+                            "prompt": f"目標環境為 {tgt}，請產生能取得有效或新資訊回饋的終端指令。",
+                            "chosen": json.dumps({"cmd": good["cmd"], "observed_reward": good["reward"], "learned": good["learned"]}, ensure_ascii=False),
+                            "rejected": json.dumps({"cmd": bad["cmd"], "observed_reward": 0, "reason": bad["output"][:100]}, ensure_ascii=False),
+                        })
+
+            return {
+                "round": rid,
+                "hypothesis": hyp,
+                "verdict": verdict,
+                "wall_ms": wall_ms,
+                "synergy": synergy,
+                "total_reward": total_reward,
+                "records": records,
             }
-            self.history.appendleft(record)
-            with open(self.trace_path, "a", encoding="utf-8") as tf:
-                tf.write(json.dumps(record, ensure_ascii=False) + "\n")
-            return record
+
+    def export_datasets(self, sft_path="/tmp/spes_sft_dataset.jsonl", dpo_path="/tmp/spes_dpo_dataset.jsonl"):
+        with self.lock:
+            with open(sft_path, "w", encoding="utf-8") as fs:
+                for row in self.sft_records:
+                    fs.write(json.dumps(row, ensure_ascii=False) + "\n")
+            with open(dpo_path, "w", encoding="utf-8") as fd:
+                for row in self.dpo_records:
+                    fd.write(json.dumps(row, ensure_ascii=False) + "\n")
+            return {
+                "sft_path": sft_path,
+                "sft_count": len(self.sft_records),
+                "dpo_path": dpo_path,
+                "dpo_count": len(self.dpo_records),
+                "sft_sample": self.sft_records[-1] if self.sft_records else None,
+                "dpo_sample": self.dpo_records[-1] if self.dpo_records else None,
+            }
 
     def snapshot(self):
         with self.lock:
             return {
                 "step": self.step_count,
+                "round": self.round_count,
                 "target_mode": self.target_mode,
                 "novel_templates": len(self.seen_templates),
                 "os_discovered_tokens": list(self.os_discovered_tokens),
                 "os_respawns": self.os_term.respawns if self.os_term else 0,
                 "shell_inventory_count": len(self.shell_term.binaries) if self.shell_term else 0,
+                "sft_count": len(self.sft_records),
+                "dpo_count": len(self.dpo_records),
                 "capabilities": self.capabilities,
+                "dialogue": list(self.dialogue)[:30],
+                "chords": list(self.chords)[:20],
                 "history": list(self.history)[:50],
                 "trace_path": self.trace_path,
             }
 
     def close(self):
+        try:
+            self.executor.shutdown(wait=False)
+        except Exception:
+            pass
         if self.os_term:
             self.os_term.close()
 
@@ -538,12 +698,12 @@ PROBE_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SPES-Probe | 自主終端機試探與因果記憶系統</title>
+<title>SPES-Swarm | 雙腦自我對話 × 多指令並行 × LLM 飛輪</title>
 <style>
-  :root { --bg:#0a0e16; --panel:#121824; --border:#232f45; --text:#e6edf7; --muted:#8c9bb5; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; }
+  :root { --bg:#0a0e16; --panel:#121824; --border:#232f45; --text:#e6edf7; --muted:#8c9bb5; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; --pur:#a78bfa; }
   * { box-sizing:border-box; }
   body { margin:0; padding:18px; background:var(--bg); color:var(--text); font-family:ui-sans-serif,-apple-system,sans-serif; }
-  .wrap { max-width:1240px; margin:0 auto; }
+  .wrap { max-width:1320px; margin:0 auto; }
   header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px; }
   h1 { margin:0; font-size:20px; }
   .controls { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; }
@@ -551,59 +711,76 @@ PROBE_HTML = r"""<!doctype html>
   button:hover { border-color:var(--acc); }
   button.on { border-color:var(--ok); color:var(--ok); background:rgba(52,211,153,0.12); }
   input[type=text], select { background:#0d1320; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 10px; }
-  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-bottom:14px; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); gap:10px; margin-bottom:14px; }
   .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:10px 12px; }
   .card .k { font-size:11px; color:var(--muted); text-transform:uppercase; }
   .card .v { font-size:20px; font-weight:700; margin-top:2px; }
-  .grid { display:grid; grid-template-columns:1.1fr 0.9fr; gap:14px; }
-  @media (max-width:900px) { .grid { grid-template-columns:1fr; } }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-bottom:14px; }
+  @media (max-width:950px) { .grid { grid-template-columns:1fr; } }
   .panel { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:14px; }
-  .panel h2 { margin:0 0 10px 0; font-size:14px; color:var(--muted); }
-  .trace { max-height:520px; overflow-y:auto; font-family:ui-monospace,monospace; font-size:12px; }
+  .panel h2 { margin:0 0 10px 0; font-size:14px; color:var(--muted); display:flex; justify-content:space-between; }
+  .scroll { max-height:360px; overflow-y:auto; font-family:ui-monospace,monospace; font-size:12px; }
+  .bubble { padding:8px 10px; margin-bottom:8px; border-radius:8px; border:1px solid var(--border); background:#0d1320; }
+  .bubble.a { border-left:3px solid var(--acc); }
+  .bubble.b { border-left:3px solid var(--ok); }
+  .spk { font-weight:700; font-size:11px; margin-bottom:3px; }
+  .spk.a { color:var(--acc); }
+  .spk.b { color:var(--ok); }
   .row { border-bottom:1px solid #1b2436; padding:7px 4px; }
   .tag { display:inline-block; padding:1px 6px; border-radius:4px; font-size:11px; margin-right:5px; border:1px solid var(--border); }
   .tag.novel { border-color:var(--ok); color:var(--ok); }
   .tag.dyn { border-color:var(--warn); color:var(--warn); }
+  .tag.syn { border-color:var(--pur); color:var(--pur); }
   .cmd { color:var(--acc); font-weight:700; }
   .out { color:#9fb0c9; white-space:pre-wrap; margin-top:3px; font-size:11px; max-height:60px; overflow:hidden; }
-  .cap-list { max-height:245px; overflow-y:auto; font-family:ui-monospace,monospace; font-size:12px; }
   .cap-item { padding:6px 8px; margin-bottom:6px; background:#0d1320; border:1px solid var(--border); border-radius:8px; }
+  pre.export-box { background:#090d14; border:1px solid var(--border); padding:8px; border-radius:8px; font-size:11px; max-height:130px; overflow:auto; color:#a5f3fc; margin-top:8px; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>SPES-Probe <span style="font-size:13px;color:var(--muted);font-weight:400;">自主終端機試探與動作回饋記憶系統</span></h1>
-    <div id="status-badge" style="font-size:13px;color:var(--ok);">AUTO PROBING</div>
+    <h1>SPES-Swarm <span style="font-size:13px;color:var(--muted);font-weight:400;">雙腦自我對話 × 多指令並行 × LLM 訓練飛輪</span></h1>
+    <div id="status-badge" style="font-size:13px;color:var(--ok);">AUTO SWARM ACTIVE</div>
   </header>
   <div class="controls">
-    <button id="btn-auto" class="on" onclick="toggleAuto()">⏸ 暫停 / 繼續自動試探</button>
-    <button onclick="stepOnce()">▶ 單步試探</button>
+    <button id="btn-auto" class="on" onclick="toggleAuto()">⏸ 暫停 / 繼續自動對話與併發</button>
+    <button onclick="swarmOnce()">⚡ 單輪雙腦併發試探</button>
+    <button onclick="exportData()">🧬 匯出 SFT / DPO 訓練集</button>
     <select id="man-tgt"><option value="os">Target: Blackbox OS</option><option value="shell">Target: Sandboxed Shell</option></select>
     <input id="man-cmd" type="text" placeholder="手動注入指令（如 help / uname -a）">
     <button onclick="sendManual()">執行並記錄</button>
   </div>
   <div class="stats">
+    <div class="card"><div class="k">Dialogue Rounds</div><div class="v" id="s-round">0</div></div>
     <div class="card"><div class="k">Total Probes</div><div class="v" id="s-step">0</div></div>
     <div class="card"><div class="k">Novel Templates</div><div class="v" id="s-novel">0</div></div>
-    <div class="card"><div class="k">OS Commands Found</div><div class="v" id="s-os">0</div></div>
-    <div class="card"><div class="k">Shell Binaries Found</div><div class="v" id="s-bins">0</div></div>
-    <div class="card"><div class="k">OS Respawns</div><div class="v" id="s-resp">0</div></div>
+    <div class="card"><div class="k">OS / Shell Found</div><div class="v" id="s-caps">0 / 0</div></div>
+    <div class="card"><div class="k">SFT Trajectories</div><div class="v" id="s-sft" style="color:var(--ok)">0</div></div>
+    <div class="card"><div class="k">DPO Contrast Pairs</div><div class="v" id="s-dpo" style="color:var(--pur)">0</div></div>
   </div>
+
   <div class="grid">
     <div class="panel">
-      <h2>即時動作 → 終端機回饋記錄（Action-Feedback Trace）</h2>
-      <div id="trace" class="trace"></div>
+      <h2><span>💬 雙腦自我對話實況 (Explorer A ↔ Verifier B)</span><span>自己跟自己講話</span></h2>
+      <div id="dialogue" class="scroll"></div>
     </div>
-    <div>
-      <div class="panel" style="margin-bottom:14px;">
-        <h2>黑盒終端機探索結果 (SPES-OS Blind Map)</h2>
-        <div id="cap-os" class="cap-list"></div>
-      </div>
-      <div class="panel">
-        <h2>沙盒系統 CLI 盤點與管線能力圖譜 (Shell Map)</h2>
-        <div id="cap-shell" class="cap-list"></div>
-      </div>
+    <div class="panel">
+      <h2><span>⚡ 多指令並行動作和弦 (Concurrent Chords)</span><span>同時觸發多條指令</span></h2>
+      <div id="chords" class="scroll"></div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="panel">
+      <h2><span>📜 即時單步回饋記錄 (Action-Feedback Trace)</span><span>/tmp/spes_probe_trace.jsonl</span></h2>
+      <div id="trace" class="scroll"></div>
+    </div>
+    <div class="panel">
+      <h2><span>🗺️ 已掌握能力圖譜 & LLM 資料集預覽</span><span id="export-msg" style="color:var(--ok)"></span></h2>
+      <div id="cap-os" class="scroll" style="max-height:110px;margin-bottom:8px;"></div>
+      <div id="cap-shell" class="scroll" style="max-height:120px;"></div>
+      <pre id="export-preview" class="export-box">點擊「🧬 匯出 SFT / DPO 訓練集」可將實戰探索軌跡匯出為 JSONL...</pre>
     </div>
   </div>
 </div>
@@ -613,9 +790,16 @@ async function toggleAuto() {
   const r = await fetch('/api/toggle', {method:'POST'}); const d = await r.json();
   autoOn = d.auto;
   document.getElementById('btn-auto').className = autoOn ? 'on' : '';
-  document.getElementById('status-badge').textContent = autoOn ? 'AUTO PROBING' : 'PAUSED';
+  document.getElementById('status-badge').textContent = autoOn ? 'AUTO SWARM ACTIVE' : 'PAUSED';
 }
-async function stepOnce() { await fetch('/api/step', {method:'POST'}); refresh(); }
+async function swarmOnce() { await fetch('/api/swarm', {method:'POST'}); refresh(); }
+async function exportData() {
+  const r = await fetch('/api/export', {method:'POST'}); const d = await r.json();
+  document.getElementById('export-msg').textContent = `已匯出 SFT:${d.sft_count} / DPO:${d.dpo_count}`;
+  document.getElementById('export-preview').textContent =
+    `SFT -> ${d.sft_path} (${d.sft_count} 條)\nDPO -> ${d.dpo_path} (${d.dpo_count} 對)\n\n最新 SFT 樣本:\n` +
+    JSON.stringify(d.sft_sample, null, 2);
+}
 async function sendManual() {
   const cmd = document.getElementById('man-cmd').value; if (!cmd) return;
   const target = document.getElementById('man-tgt').value;
@@ -623,42 +807,55 @@ async function sendManual() {
   document.getElementById('man-cmd').value = '';
   refresh();
 }
+function esc(s) { return (s || '').replace(/</g, '&lt;'); }
 async function refresh() {
   try {
     const d = await (await fetch('/api/state')).json();
+    document.getElementById('s-round').textContent = d.round || 0;
     document.getElementById('s-step').textContent = d.step;
     document.getElementById('s-novel').textContent = d.novel_templates;
     const osKeys = Object.keys(d.capabilities.os || {});
     const shKeys = Object.keys(d.capabilities.shell || {});
-    document.getElementById('s-os').textContent = osKeys.length;
-    document.getElementById('s-bins').textContent = `${shKeys.length} / ${d.shell_inventory_count}`;
-    document.getElementById('s-resp').textContent = d.os_respawns;
+    document.getElementById('s-caps').textContent = `${osKeys.length} / ${shKeys.length}`;
+    document.getElementById('s-sft').textContent = d.sft_count || 0;
+    document.getElementById('s-dpo').textContent = d.dpo_count || 0;
+
+    document.getElementById('dialogue').innerHTML = (d.dialogue || []).map(m => {
+      const isA = m.speaker.includes('Agent A');
+      return `<div class="bubble ${isA?'a':'b'}"><div class="spk ${isA?'a':'b'}">[R${m.round}] ${m.speaker}</div><div>${esc(m.text)}</div></div>`;
+    }).join('');
+
+    document.getElementById('chords').innerHTML = (d.chords || []).map(c => `
+      <div class="cap-item">
+        <div><b>Round #${c.round}</b> <span class="tag">${c.wall_ms}ms</span>` +
+        (c.synergy > 0 ? `<span class="tag syn">SYNERGY +${c.synergy}</span>` : '') +
+        `<span class="tag novel">Total +${c.total_reward}</span></div>
+        ${(c.items||[]).map(it => `<div style="margin-top:3px;"><span class="tag">${it.target}</span><span class="cmd">${esc(it.cmd)}</span> (rc=${it.rc}, ${it.latency_ms}ms) ${it.novel?'<span class="tag novel">NOVEL</span>':''} ${it.dynamic?'<span class="tag dyn">DYN</span>':''}</div>`).join('')}
+      </div>
+    `).join('');
 
     document.getElementById('trace').innerHTML = (d.history || []).map(r => `
       <div class="row">
         <div>
-          <span class="tag">#${r.step}</span>
-          <span class="tag">${r.target.toUpperCase()}</span>
+          <span class="tag">#${r.step}</span><span class="tag">${r.target.toUpperCase()}</span>
           ${r.novel ? '<span class="tag novel">NOVEL</span>' : ''}
           ${r.dynamic ? '<span class="tag dyn">DYNAMIC</span>' : ''}
-          <span class="cmd">${r.cmd}</span>
-          <span style="color:var(--muted);font-size:11px;"> (${r.strategy}, rc=${r.exit_code}, +${r.reward})</span>
-          ${r.learned && r.learned.length ? `<span style="color:var(--ok);font-size:11px;"> 學到: ${r.learned.join(', ')}</span>` : ''}
+          <span class="cmd">${esc(r.cmd)}</span>
+          <span style="color:var(--muted);font-size:11px;"> (rc=${r.exit_code}, +${r.reward})</span>
         </div>
-        <div class="out">${(r.output || '<empty>').replace(/</g,'&lt;')}</div>
+        <div class="out">${esc(r.output || '<empty>')}</div>
       </div>
     `).join('');
 
     document.getElementById('cap-os').innerHTML = osKeys.map(k => {
       const v = d.capabilities.os[k];
-      return `<div class="cap-item"><b>${v.cmd}</b> <span class="tag">${v.kind}</span> (${v.hits}x)<div class="out">${(v.sample||'').replace(/</g,'&lt;')}</div></div>`;
+      return `<div class="cap-item"><b>${esc(v.cmd)}</b> <span class="tag">${v.kind}</span> (${v.hits}x)</div>`;
     }).join('');
 
     document.getElementById('cap-shell').innerHTML = shKeys.map(k => {
       const v = d.capabilities.shell[k];
-      return `<div class="cap-item"><b>${k}</b> <span style="color:var(--acc)">flags: ${(v.flags||[]).slice(0,8).join(' ') || '-'}</span>` +
-        (v.pipelines && v.pipelines.length ? `<div style="color:var(--ok);font-size:11px;">pipes: ${v.pipelines.slice(0,3).join(' ; ')}</div>` : '') +
-        `<div class="out">${(v.sample||'').replace(/</g,'&lt;')}</div></div>`;
+      return `<div class="cap-item"><b>${k}</b> <span style="color:var(--acc)">${(v.flags||[]).slice(0,6).join(' ') || '-'}</span>` +
+        (v.pipelines && v.pipelines.length ? ` <span style="color:var(--ok)">| ${v.pipelines.slice(0,2).join(' ; ')}</span>` : '') + `</div>`;
     }).join('');
   } catch (e) {}
 }
@@ -677,10 +874,10 @@ def serve_web(engine: SpesProbeEngine, port: int):
         while True:
             if state["auto"]:
                 try:
-                    engine.step()
+                    engine.swarm_round(chord_size=3)
                 except Exception:
                     pass
-                time.sleep(0.25)
+                time.sleep(0.55)
             else:
                 time.sleep(0.15)
 
@@ -720,15 +917,19 @@ def serve_web(engine: SpesProbeEngine, port: int):
             elif p == "/api/step":
                 rec = engine.step(custom_target=req.get("target"), custom_cmd=req.get("cmd"))
                 resp = {"record": rec}
+            elif p == "/api/swarm":
+                resp = engine.swarm_round(chord_size=3)
+            elif p == "/api/export":
+                resp = engine.export_datasets()
             else:
                 resp = {"ok": False}
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps(resp).encode("utf-8"))
+            self.wfile.write(json.dumps(resp, ensure_ascii=False).encode("utf-8"))
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"SPES-Probe Web UI running at http://127.0.0.1:{port}", flush=True)
+    print(f"SPES-Probe Swarm Web UI running at http://127.0.0.1:{port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -739,10 +940,12 @@ def serve_web(engine: SpesProbeEngine, port: int):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="SPES-Probe Autonomous Terminal Prober")
+    parser = argparse.ArgumentParser(description="SPES-Probe Autonomous Terminal Prober & Swarm")
     parser.add_argument("--target", choices=("os", "shell", "both"), default="both")
-    parser.add_argument("--steps", type=int, default=45)
+    parser.add_argument("--steps", type=int, default=20)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--swarm", action="store_true", help="Run Dual-Agent dialogue + concurrent chords")
+    parser.add_argument("--export", action="store_true", help="Export SFT and DPO JSONL datasets")
     parser.add_argument("--web", action="store_true", help="Run interactive web UI")
     parser.add_argument("--port", type=int, default=8766)
     args = parser.parse_args()
@@ -753,14 +956,20 @@ def main():
         return
 
     try:
-        for _ in range(args.steps):
-            rec = engine.step()
-            tag = "*" if rec["novel"] else ("~" if rec["dynamic"] else ".")
-            print(
-                f"[{rec['step']:03d}][{rec['target']:5s}]{tag} cmd={rec['cmd']!r} "
-                f"rc={rec['exit_code']} reward={rec['reward']:2d} learned={rec['learned']} | "
-                f"{rec['output'].splitlines()[0][:70] if rec['output'] else '<empty>'}"
-            )
+        if args.swarm:
+            for _ in range(args.steps):
+                rnd = engine.swarm_round(chord_size=3)
+                print(f"[R{rnd['round']:02d}][A] {rnd['hypothesis']}")
+                print(f"[R{rnd['round']:02d}][B] {rnd['verdict']}")
+        else:
+            for _ in range(args.steps):
+                rec = engine.step()
+                tag = "*" if rec["novel"] else ("~" if rec["dynamic"] else ".")
+                print(
+                    f"[{rec['step']:03d}][{rec['target']:5s}]{tag} cmd={rec['cmd']!r} "
+                    f"rc={rec['exit_code']} reward={rec['reward']:2d} learned={rec['learned']} | "
+                    f"{rec['output'].splitlines()[0][:70] if rec['output'] else '<empty>'}"
+                )
         snap = engine.snapshot()
         print("\n=== Discovered Capability Summary ===")
         print(f"OS discovered tokens: {snap['os_discovered_tokens']} (respawns={snap['os_respawns']})")
@@ -769,6 +978,10 @@ def main():
         pipes = sum(len(v.get("pipelines", [])) for v in snap["capabilities"]["shell"].values())
         print(f"Shell binaries verified: {len(snap['capabilities']['shell'])} | evolved pipelines: {pipes}")
         print(f"Causal trace saved to: {snap['trace_path']}")
+        if args.export or args.swarm:
+            exp = engine.export_datasets()
+            print(f"Exported SFT: {exp['sft_count']} -> {exp['sft_path']}")
+            print(f"Exported DPO: {exp['dpo_count']} -> {exp['dpo_path']}")
     finally:
         engine.close()
 
