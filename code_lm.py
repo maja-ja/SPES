@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Dual-Channel Code-Grounded Bilingual LLM Trained From Scratch (0).
+Dual-Channel + Chain-of-Code + Resumable Inquiry SPES LLM Trained From Scratch (0).
 
-Dynamic Grammar State Machine during decoding:
-  1. Router step (# ASK: ...\n -> chooses # CODE:\n, # CMD: , or # Q_HUMAN: )
-  2. # Q_HUMAN: -> unlocks UTF-8 natural language to ask clarifying questions
-  3. # CODE:\n / # CMD: / # FIX:\n -> locks hard code_only_allowed mask (0% prose),
-     executes generated code in real Python/Shell sandbox, feeds real # OUT:/# RC:,
-     then unlocks lang_allowed for grounded # SAY: summary.
+Unified Capabilities:
+  1. Dynamic Channel Routing (# Q_HUMAN:, # Q_ENV:, # ASSERT:, # CODE:, # CMD:, # FIX:)
+  2. Multi-Turn Resumption (# Q_HUMAN: pauses cleanly -> # ANS: resumes into locked code exec)
+  3. Read-Only Environment Probing (# Q_ENV: runs read-only probe -> # ENV: -> # CODE:)
+  4. Test-First Chain-of-Code (# ASSERT:\n -> # CODE:\n) + Multi-Round Self-Repair (# TRY -> # ERR -> # FIX)
+  5. Anti-Failure Replay Logging + KL-Anchored Execution GRPO RL
 """
 
 import argparse
@@ -16,14 +16,15 @@ import json
 import math
 import os
 import random
+import re
 import time
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from code_corpus import run_py_verified
 from code_tokenizer import CodeOnlyTokenizer
+from dual_runtime import run_py_verified, run_readonly_env_probe
 from probe import SandboxedShellTerminal
 
 
@@ -65,7 +66,7 @@ class Block(nn.Module):
 
 
 class SpesCodeGPT(nn.Module):
-    def __init__(self, vocab_size, block_size=200, n_layer=6, n_head=8, n_embd=256):
+    def __init__(self, vocab_size, block_size=224, n_layer=6, n_head=8, n_embd=256):
         super().__init__()
         self.block_size = block_size
         self.tok_emb = nn.Embedding(vocab_size, n_embd)
@@ -96,7 +97,7 @@ class SpesCodeGPT(nn.Module):
         return logits, loss
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens=72, temperature=0.0, stop_ids=(), output_mask=None, stop_on_newline=False, newline_id=-1):
+    def generate(self, idx, max_new_tokens=96, temperature=0.0, stop_ids=(), output_mask=None, stop_on_newline=False, newline_id=-1):
         for _ in range(max_new_tokens):
             idx_cond = idx[:, -self.block_size :]
             logits, _ = self(idx_cond)
@@ -115,7 +116,15 @@ class SpesCodeGPT(nn.Module):
         return idx
 
 
-def load_episodes(corpus_path, tok, block_size=200):
+def build_masks(tok, device):
+    return {
+        "code": torch.tensor(tok.output_allowed, dtype=torch.bool, device=device),
+        "lang": torch.tensor(tok.lang_allowed, dtype=torch.bool, device=device),
+        "router": torch.tensor(tok.router_allowed, dtype=torch.bool, device=device),
+    }
+
+
+def load_episodes(corpus_path, tok, block_size=224):
     raw = open(corpus_path, "r", encoding="utf-8").read()
     chunks = [c.strip() + "\n" for c in raw.split("<SEP>") if c.strip()]
     in_seqs, tgt_seqs = [], []
@@ -135,73 +144,153 @@ def load_episodes(corpus_path, tok, block_size=200):
 def extract_code_block(generated_text):
     lines = []
     for ln in generated_text.splitlines():
-        if ln.startswith(("# OUT:", "# RC:", "# ERR:", "# OBS:", "# ASK:", "# SAY:", "# Q_HUMAN:")):
+        if ln.startswith(("# OUT:", "# RC:", "# ERR:", "# OBS:", "# ASK:", "# SAY:", "# Q_HUMAN:", "# ENV:", "# ANS:", "# TASK:", "# PUB:", "# EDGE:", "# REF:")):
             break
         lines.append(ln)
     return "\n".join(lines).strip()
 
 
-def run_dual_turn(model, tok, prompt_text, device, masks, sh_term, temperature=0.0):
-    """Execute Dual-Channel decoding: Route -> (Clarify OR Code-Locked Exec -> Grounded SAY)."""
+def split_assert_and_code(channel, raw_block):
+    """If # ASSERT:\\n precedes # CODE:\\n, separate test-first assertions and implementation."""
+    if channel == "# ASSERT:\n" and "# CODE:\n" in raw_block:
+        a_part, c_part = raw_block.split("# CODE:\n", 1)
+        return a_part.strip(), c_part.strip()
+    return "", raw_block.strip()
+
+
+def run_dual_turn(model, tok, prompt_text, device, masks, sh_term, temperature=0.0, max_repairs=2, repair_log=None):
+    """
+    Execute Dual-Channel turn with dynamic masks, # Q_ENV: probe hop, # ASSERT: test-first,
+    and # TRY -> # ERR -> # FIX self-repair loop.
+    """
     model.eval()
     nl_id = tok.tok_to_id["\n"]
     stop_base = (tok.eos_id, tok.sep_id)
-    p_ids = tok.encode(prompt_text, add_bos=True, add_eos=False)
-    x = torch.tensor([p_ids], dtype=torch.long, device=device)
+    trace = []
 
-    # Check if prompt already ended with # FIX:\n
-    if prompt_text.endswith("# FIX:\n"):
-        channel = "# FIX:\n"
-    else:
-        r_out = model.generate(x, max_new_tokens=1, temperature=temperature, output_mask=masks["router"])
-        ch_id = r_out[0, -1].item()
-        channel = tok.id_to_tok[ch_id]
-        x = r_out
+    def _route_and_gen_code(cur_prompt):
+        p_ids = tok.encode(cur_prompt, add_bos=True, add_eos=False)
+        x = torch.tensor([p_ids], dtype=torch.long, device=device)
+        if cur_prompt.endswith("# FIX:\n"):
+            ch = "# FIX:\n"
+        elif cur_prompt.endswith("# CODE:\n"):
+            ch = "# CODE:\n"
+        else:
+            r_out = model.generate(x, max_new_tokens=1, temperature=temperature, output_mask=masks["router"])
+            ch = tok.id_to_tok[r_out[0, -1].item()]
+            x = r_out
+        return ch, x
 
+    channel, x = _route_and_gen_code(prompt_text)
+    trace.append(("ROUTE", channel.strip()))
+
+    # 1. Human Inquiry suspension (# Q_HUMAN:)
     if channel == "# Q_HUMAN: ":
         q_out = model.generate(
             x, max_new_tokens=64, temperature=temperature, stop_ids=stop_base,
             output_mask=masks["lang"], stop_on_newline=True, newline_id=nl_id,
         )
         question = tok.decode(q_out[0, x.size(1) :].tolist(), skip_special=True).strip()
+        trace.append(("Q_HUMAN", question))
         return {
             "channel": channel,
             "code": "",
+            "assert_code": "",
+            "env_probe": "",
+            "env_obs": "",
             "code_only": True,
             "rc": 0,
             "out": "",
             "say": question,
             "err": None,
+            "repairs": 0,
+            "trace": trace,
         }
 
-    # Code-only channel (# CODE:\n, # CMD: , or # FIX:\n)
-    c_out = model.generate(
-        x, max_new_tokens=64, temperature=temperature, stop_ids=stop_base,
-        output_mask=masks["code"],
-    )
+    # 2. Read-Only Environment Probe hop (# Q_ENV: -> sandbox probe -> # ENV: -> code route)
+    env_probe = ""
+    env_obs = ""
+    active_prompt = prompt_text
+    if channel == "# Q_ENV: ":
+        p_out = model.generate(
+            x, max_new_tokens=48, temperature=temperature, stop_ids=stop_base,
+            output_mask=masks["code"], stop_on_newline=True, newline_id=nl_id,
+        )
+        raw_probe = tok.decode(p_out[0, x.size(1) :].tolist(), skip_special=True)
+        env_probe = extract_code_block(raw_probe).splitlines()[0].strip() if raw_probe.strip() else ""
+        obs, p_rc, p_err = run_readonly_env_probe(env_probe, sh_term=sh_term)
+        m = re.search(r"\d+", obs)
+        env_obs = m.group() if (p_rc == 0 and m) else obs
+        trace.append(("Q_ENV", env_probe, env_obs, p_rc))
+        active_prompt = f"{prompt_text}# Q_ENV: {env_probe}\n# ENV: {env_obs}\n"
+        # Hop into code execution channel
+        sub_ch, x = _route_and_gen_code(active_prompt)
+        if sub_ch in ("# Q_HUMAN: ", "# Q_ENV: "):
+            sub_ch = "# CODE:\n"
+            x = torch.tensor([tok.encode(active_prompt + sub_ch, add_bos=True, add_eos=False)], dtype=torch.long, device=device)
+        exec_channel = sub_ch
+    else:
+        exec_channel = channel
+
+    # 3. Code-Only Execution Channel (# CODE:\n, # CMD: , # FIX:\n, # ASSERT:\n)
+    c_out = model.generate(x, max_new_tokens=88, temperature=temperature, stop_ids=stop_base, output_mask=masks["code"])
     gen_code_raw = tok.decode(c_out[0, x.size(1) :].tolist(), skip_special=True)
     code_only_flag = not any(ord(ch) > 127 for ch in gen_code_raw)
-    code = extract_code_block(gen_code_raw)
+    cleaned = extract_code_block(gen_code_raw)
+    assert_code, code = split_assert_and_code(exec_channel, cleaned)
 
-    if channel == "# CMD: ":
-        cmd_line = code.splitlines()[0].strip() if code else ""
-        if cmd_line:
-            res = sh_term.execute(cmd_line)
-            out = res["output"].splitlines()[0].strip() if res["output"] else ""
-            rc = res["exit_code"]
-            err = None if rc == 0 else f"rc={rc}"
-        else:
-            out, rc, err = "", 1, "EmptyCmd"
-        code = cmd_line
-    else:
+    def _exec_candidate(ch_name, cand_code, cand_assert=""):
+        if ch_name == "# CMD: ":
+            cmd_line = cand_code.splitlines()[0].strip() if cand_code else ""
+            if cmd_line:
+                res = sh_term.execute(cmd_line)
+                out_s = res["output"].splitlines()[0].strip() if res["output"] else ""
+                rc_i = res["exit_code"]
+                return cmd_line, out_s, rc_i, (None if rc_i == 0 else f"rc={rc_i}")
+            return "", "", 1, "EmptyCmd"
         try:
-            compile(code, "<dual>", "exec")
-            out, rc, err = run_py_verified(code)
+            compile((cand_assert + "\n" + cand_code).strip(), "<dual>", "exec")
+            out_s, rc_i, err_s, _ = run_py_verified(cand_code, assert_code=cand_assert)
+            return cand_code, out_s, rc_i, err_s
         except SyntaxError:
-            out, rc, err = "", 1, "SyntaxError"
+            return cand_code, "", 1, "SyntaxError"
 
-    # Grounded # SAY: generation using real execution # OUT: / # RC:
-    full_prefix = prompt_text if prompt_text.endswith("# FIX:\n") else prompt_text + channel
+    code, out, rc, err = _exec_candidate(exec_channel, code, assert_code)
+    trace.append(("EXEC", exec_channel.strip(), rc, out, err))
+
+    # 4. Multi-round Self-Repair (# TRY -> # ERR -> # FIX) for Python failures
+    repairs = 0
+    if exec_channel != "# CMD: " and rc != 0 and max_repairs > 0:
+        bad_code = code
+        bad_err = err or "RuntimeError"
+        for _ in range(max_repairs):
+            repairs += 1
+            fix_prompt = f"{active_prompt}# TRY:\n{bad_code}\n# ERR: {bad_err}\n# FIX:\n"
+            f_ids = tok.encode(fix_prompt, add_bos=True, add_eos=False)
+            fx = torch.tensor([f_ids], dtype=torch.long, device=device)
+            f_out = model.generate(fx, max_new_tokens=72, temperature=temperature, stop_ids=stop_base, output_mask=masks["code"])
+            f_raw = tok.decode(f_out[0, len(f_ids) :].tolist(), skip_special=True)
+            code_only_flag = code_only_flag and not any(ord(ch) > 127 for ch in f_raw)
+            f_code = extract_code_block(f_raw)
+            f_code, f_out_s, f_rc, f_err = _exec_candidate("# FIX:\n", f_code, "")
+            trace.append(("REPAIR", repairs, f_rc, f_out_s, f_err))
+            if f_rc == 0:
+                if repair_log is not None:
+                    repair_log.append({"bad": bad_code, "err": bad_err, "fix": f_code, "out": f_out_s})
+                code, out, rc, err = f_code, f_out_s, f_rc, f_err
+                active_prompt = f"{active_prompt}# TRY:\n{bad_code}\n# ERR: {bad_err}\n# FIX:\n"
+                exec_channel = "# FIX:\n"
+                break
+            bad_code, bad_err = f_code, (f_err or "RuntimeError")
+
+    # 5. Grounded # SAY: generation using real execution # OUT: / # RC:
+    if active_prompt.endswith(("# FIX:\n", "# CODE:\n")):
+        full_prefix = active_prompt
+    elif exec_channel == "# ASSERT:\n" and assert_code:
+        full_prefix = f"{active_prompt}# ASSERT:\n{assert_code}\n# CODE:\n"
+    else:
+        full_prefix = active_prompt + exec_channel
+
     say_prompt = f"{full_prefix}{code}\n# OUT: {out[:80]}\n# RC: {rc}\n# SAY: "
     s_ids = tok.encode(say_prompt, add_bos=True, add_eos=False)
     sx = torch.tensor([s_ids], dtype=torch.long, device=device)
@@ -210,41 +299,80 @@ def run_dual_turn(model, tok, prompt_text, device, masks, sh_term, temperature=0
         output_mask=masks["lang"], stop_on_newline=True, newline_id=nl_id,
     )
     say_text = tok.decode(s_out[0, len(s_ids) :].tolist(), skip_special=True).strip()
+    trace.append(("SAY", say_text))
 
     return {
         "channel": channel,
+        "exec_channel": exec_channel,
         "code": code,
+        "assert_code": assert_code,
+        "env_probe": env_probe,
+        "env_obs": env_obs,
         "code_only": code_only_flag,
         "rc": rc,
         "out": out,
         "say": say_text,
         "err": err,
+        "repairs": repairs,
+        "trace": trace,
     }
+
+
+def run_multiturn_session(model, tok, ask_text, answers_list, device, masks, sh_term, temperature=0.0):
+    """Run a resumable Dual-Channel session: # Q_HUMAN: pauses -> # ANS: resumes into execution."""
+    prompt = f"# ASK: {ask_text.strip()}\n"
+    turns = []
+    ans_idx = 0
+    for _ in range(4):
+        res = run_dual_turn(model, tok, prompt, device, masks, sh_term, temperature=temperature)
+        turns.append(res)
+        if res["channel"] != "# Q_HUMAN: ":
+            return {"status": "DONE", "final": res, "turns": turns}
+        if ans_idx >= len(answers_list):
+            return {"status": "SUSPENDED", "question": res["say"], "turns": turns}
+        ans = str(answers_list[ans_idx]).strip()
+        ans_idx += 1
+        prompt = f"{prompt}# Q_HUMAN: {res['say']}\n# ANS: {ans}\n"
+    return {"status": "MAX_TURNS", "final": turns[-1], "turns": turns}
 
 
 def evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=60):
     subset = eval_items[:limit]
-    code_only_ok = 0
-    route_ok = 0
-    solved = 0
-    clarify_total = 0
-    clarify_ok = 0
-    exec_total = 0
-    exec_rc0 = 0
+    code_only_ok = route_ok = solved = 0
+    clarify_total = clarify_ok = resume_ok = 0
+    env_total = env_ok = 0
+    exec_total = exec_rc0 = repaired_cnt = 0
     samples = {}
 
     for item in subset:
+        kind = item["kind"]
         res = run_dual_turn(model, tok, item["prompt"], device, masks, sh_term, temperature=0.0)
         if res["code_only"]:
             code_only_ok += 1
-        if res["channel"] == item["expected_channel"]:
+        exp_ch = item["expected_channel"]
+        if res["channel"] == exp_ch or (exp_ch == "# ASSERT:\n" and res["channel"] in ("# ASSERT:\n", "# CODE:\n")):
             route_ok += 1
+        if res["repairs"] > 0 and res["rc"] == 0:
+            repaired_cnt += 1
 
-        kind = item["kind"]
-        if kind == "zh_clarify":
+        if kind == "zh_clarify_resume":
             clarify_total += 1
-            if res["channel"] == "# Q_HUMAN: " and len(res["say"]) >= 4 and any(ord(c) > 127 for c in res["say"]):
+            asked_ok = (res["channel"] == "# Q_HUMAN: " and len(res["say"]) >= 4 and any(ord(c) > 127 for c in res["say"]))
+            if asked_ok:
                 clarify_ok += 1
+                ask_txt = item["prompt"].replace("# ASK: ", "").strip()
+                sess = run_multiturn_session(model, tok, ask_txt, [item["resume_answer"]], device, masks, sh_term, temperature=0.0)
+                if sess["status"] == "DONE" and sess["final"]["rc"] == 0 and sess["final"]["out"] == item["expected"]:
+                    resume_ok += 1
+                    solved += 1
+                res = {**res, "resumed_out": sess.get("final", {}).get("out", ""), "resumed_say": sess.get("final", {}).get("say", "")}
+        elif kind == "zh_env_probe":
+            env_total += 1
+            exec_total += 1
+            if res["rc"] == 0:
+                exec_rc0 += 1
+            if res["channel"] == "# Q_ENV: " and res["rc"] == 0 and res["out"] == item["expected"]:
+                env_ok += 1
                 solved += 1
         else:
             exec_total += 1
@@ -262,10 +390,13 @@ def evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=60):
                 "kind": kind,
                 "prompt": item["prompt"].strip(),
                 "channel": res["channel"].strip(),
+                "assert_code": res.get("assert_code", ""),
+                "env_probe": res.get("env_probe", ""),
+                "env_obs": res.get("env_obs", ""),
                 "code": res["code"],
-                "out": res["out"],
+                "out": res.get("resumed_out", res["out"]),
                 "rc": res["rc"],
-                "say": res["say"],
+                "say": res.get("resumed_say", res["say"]),
                 "expected": item["expected"],
             }
 
@@ -276,15 +407,16 @@ def evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=60):
         "route_pct": round(100.0 * route_ok / n, 1),
         "exec_pct": round(100.0 * exec_rc0 / max(1, exec_total), 1),
         "clarify_pct": round(100.0 * clarify_ok / max(1, clarify_total), 1),
-        "clarify_ok": clarify_ok,
-        "clarify_total": clarify_total,
+        "resume_pct": round(100.0 * resume_ok / max(1, clarify_total), 1),
+        "env_pct": round(100.0 * env_ok / max(1, env_total), 1),
+        "repaired": repaired_cnt,
         "exact_solved": solved,
         "solve_pct": round(100.0 * solved / n, 1),
         "samples": list(samples.values()),
     }
 
 
-def rl_execution_tune(model, tok, device, code_mask, rl_steps=50, group_k=4, lr=5e-5, kl_beta=0.15, seed=42):
+def rl_execution_tune(model, tok, device, code_mask, rl_steps=50, group_k=4, lr=5e-5, kl_beta=0.15, seed=42, repair_log_path=None):
     ref_model = copy.deepcopy(model).eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
@@ -294,28 +426,29 @@ def rl_execution_tune(model, tok, device, code_mask, rl_steps=50, group_k=4, lr=
     rl_prompts = []
     for _ in range(100):
         a, b, n = rng.randint(2, 25), rng.randint(1, 15), rng.randint(3, 12)
-        k = rng.randint(0, 3)
+        k = rng.randint(0, 4)
         if k == 0:
             rl_prompts.append({"prompt": f"# ASK: 幫我算 1 到 {n} 的平方和\n# CODE:\n", "expected": str(sum(x * x for x in range(1, n + 1)))})
         elif k == 1:
             rl_prompts.append({"prompt": f"# ASK: 計算 {a} 乘以 {b} 再加 {a}\n# CODE:\n", "expected": str(a * b + a)})
         elif k == 2:
-            m = n + 4
-            rl_prompts.append({"prompt": f"# ASK: 把 1 到 {m} 之間的偶數加起來\n# CODE:\n", "expected": str(sum(x for x in range(1, m + 1) if x % 2 == 0))})
-        else:
+            rl_prompts.append({"prompt": f"# ASK: 幫我算出平方和\n# Q_HUMAN: 請問你要算到幾 (n)？\n# ANS: {n}\n# CODE:\n", "expected": str(sum(x * x for x in range(1, n + 1)))})
+        elif k == 3:
             rl_prompts.append({"prompt": f"# ASK: 安全計算 {a} 除以 0 避免除零錯誤\n# TRY:\nprint({a} // 0)\n# ERR: ZeroDivisionError\n# FIX:\n", "expected": "0"})
+        else:
+            rl_prompts.append({"prompt": f"# ASK: 修正存取 [{a}, {b}] 索引越界錯誤\n# TRY:\nxs = [{a}, {b}]\nprint(xs[5])\n# ERR: IndexError\n# FIX:\n", "expected": str(b)})
 
     avg_rewards = []
+    repair_pairs = []
     for _ in range(rl_steps):
         item = rng.choice(rl_prompts)
         p_ids = tok.encode(item["prompt"], add_bos=True, add_eos=False)
         rollouts, rewards = [], []
+        good_codes, bad_tries = [], []
         model.eval()
         for _ in range(group_k):
             x = torch.tensor([p_ids], dtype=torch.long, device=device)
-            out_ids = model.generate(
-                x, max_new_tokens=56, temperature=0.75, stop_ids=(tok.eos_id, tok.sep_id), output_mask=code_mask
-            )
+            out_ids = model.generate(x, max_new_tokens=64, temperature=0.75, stop_ids=(tok.eos_id, tok.sep_id), output_mask=code_mask)
             seq = out_ids[0].tolist()
             code = extract_code_block(tok.decode(seq[len(p_ids) :], skip_special=True))
             if not code:
@@ -323,12 +456,22 @@ def rl_execution_tune(model, tok, device, code_mask, rl_steps=50, group_k=4, lr=
             else:
                 try:
                     compile(code, "<rl>", "exec")
-                    out, rc, _ = run_py_verified(code)
-                    rew = 2.0 if (rc == 0 and out == item["expected"]) else (0.2 if rc == 0 else -0.5)
+                    out, rc, err, _ = run_py_verified(code)
+                    if rc == 0 and out == item["expected"]:
+                        rew = 2.0
+                        good_codes.append(code)
+                    elif rc == 0:
+                        rew = 0.2
+                    else:
+                        rew = -0.5
+                        bad_tries.append((code, err or "RuntimeError"))
                 except SyntaxError:
                     rew = -1.0
             rollouts.append(seq[: model.block_size + 1])
             rewards.append(rew)
+
+        if good_codes and bad_tries:
+            repair_pairs.append({"bad": bad_tries[0][0], "err": bad_tries[0][1], "fix": good_codes[0]})
 
         mean_r = sum(rewards) / len(rewards)
         avg_rewards.append(mean_r)
@@ -360,57 +503,79 @@ def rl_execution_tune(model, tok, device, code_mask, rl_steps=50, group_k=4, lr=
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
 
+    if repair_log_path and repair_pairs:
+        with open(repair_log_path, "w", encoding="utf-8") as f:
+            for p in repair_pairs:
+                f.write(json.dumps(p, ensure_ascii=False) + "\n")
     return round(sum(avg_rewards) / max(1, len(avg_rewards)), 3)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Dual-Channel Bilingual + Code-Locked SPES LLM")
+    parser = argparse.ArgumentParser(description="Dual-Channel + Chain-of-Code + Resumable SPES LLM")
     parser.add_argument("--data-dir", default="/tmp/spes_code_lm")
-    parser.add_argument("--steps", type=int, default=1200)
-    parser.add_argument("--batch-size", type=int, default=64)
-    parser.add_argument("--lr", type=float, default=6e-4)
+    parser.add_argument("--steps", type=int, default=1800)
+    parser.add_argument("--batch-size", type=int, default=96)
+    parser.add_argument("--lr", type=float, default=8e-4)
     parser.add_argument("--rl-steps", type=int, default=50)
     parser.add_argument("--eval-limit", type=int, default=60)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--ask", default="", help="Chinese/English request -> auto-route (Clarify OR Code+Exec+Say)")
+    parser.add_argument("--ask", default="", help="Chinese/English request -> auto-route")
+    parser.add_argument("--answers", default="", help="Comma-separated answers to resume # Q_HUMAN: suspension")
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     tok = CodeOnlyTokenizer()
-    masks = {
-        "code": torch.tensor(tok.output_allowed, dtype=torch.bool, device=device),
-        "lang": torch.tensor(tok.lang_allowed, dtype=torch.bool, device=device),
-        "router": torch.tensor(tok.router_allowed, dtype=torch.bool, device=device),
-    }
+    masks = build_masks(tok, device)
     ckpt_path = os.path.join(args.data_dir, "code_lm_dual.pt")
+    repair_log_path = os.path.join(args.data_dir, "repair_buffer.jsonl")
     sh_term = SandboxedShellTerminal()
 
     if args.ask:
         ckpt = torch.load(ckpt_path, map_location=device)
-        model = SpesCodeGPT(tok.vocab_size, block_size=200).to(device)
+        model = SpesCodeGPT(tok.vocab_size, block_size=ckpt.get("block_size", 224)).to(device)
         model.load_state_dict(ckpt["model"])
-        res = run_dual_turn(model, tok, f"# ASK: {args.ask}\n", device, masks, sh_term, temperature=0.0)
-        print(f"=== CHANNEL: {res['channel'].strip()} ===")
-        if res["code"]:
-            print(f"[CODE-LOCKED]:\n{res['code']}")
-            print(f"[EXEC rc={res['rc']}]: {res['out']}")
-        print(f"[LANG SAY/ASK]: {res['say']}")
+        ans_list = [a.strip() for a in args.answers.split(",") if a.strip()] if args.answers else []
+        if ans_list:
+            sess = run_multiturn_session(model, tok, args.ask, ans_list, device, masks, sh_term, temperature=0.0)
+            for idx, turn in enumerate(sess["turns"], 1):
+                print(f"--- TURN {idx}: {turn['channel'].strip()} ---")
+                if turn["env_probe"]:
+                    print(f"[Q_ENV PROBE]: {turn['env_probe']} -> # ENV: {turn['env_obs']}")
+                if turn["assert_code"]:
+                    print(f"[TEST-FIRST ASSERT]:\n{turn['assert_code']}")
+                if turn["code"]:
+                    print(f"[CODE-LOCKED]:\n{turn['code']}")
+                    print(f"[EXEC rc={turn['rc']}]: {turn['out']}")
+                print(f"[LANG SAY/ASK]: {turn['say']}")
+        else:
+            res = run_dual_turn(model, tok, f"# ASK: {args.ask}\n", device, masks, sh_term, temperature=0.0)
+            print(f"=== CHANNEL: {res['channel'].strip()} ===")
+            if res["env_probe"]:
+                print(f"[Q_ENV PROBE]: {res['env_probe']} -> # ENV: {res['env_obs']}")
+            if res["assert_code"]:
+                print(f"[TEST-FIRST ASSERT]:\n{res['assert_code']}")
+            if res["code"]:
+                print(f"[CODE-LOCKED]:\n{res['code']}")
+                print(f"[EXEC rc={res['rc']}]: {res['out']}")
+            print(f"[LANG SAY/ASK]: {res['say']}")
         return
 
     corpus_path = os.path.join(args.data_dir, "corpus_dual.txt")
     eval_path = os.path.join(args.data_dir, "eval_dual.json")
-    in_data, tgt_data = load_episodes(corpus_path, tok, block_size=200)
+    block_size = 224
+    in_data, tgt_data = load_episodes(corpus_path, tok, block_size=block_size)
     eval_items = json.load(open(eval_path, "r", encoding="utf-8"))
 
-    model = SpesCodeGPT(vocab_size=tok.vocab_size, block_size=200, n_layer=6, n_head=8, n_embd=256).to(device)
+    model = SpesCodeGPT(vocab_size=tok.vocab_size, block_size=block_size, n_layer=6, n_head=8, n_embd=256).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"Initialized Dual-Channel SpesCodeGPT from 0: params={n_params:,}, vocab={tok.vocab_size}, device={device}, episodes={len(in_data)}", flush=True)
+    print(f"Initialized Unified Dual-Channel SpesCodeGPT from 0: params={n_params:,}, vocab={tok.vocab_size}, device={device}, episodes={len(in_data)}", flush=True)
 
     eval0 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
-    print(f"[STAGE 0 RANDOM]   route={eval0['route_pct']}% | code_only={eval0['code_only_pct']}% | exec={eval0['exec_pct']}% | clarify={eval0['clarify_pct']}% | solved={eval0['solve_pct']}% ({eval0['exact_solved']}/{eval0['evaluated']})", flush=True)
+    print(f"[STAGE 0 RANDOM]   route={eval0['route_pct']}% | code_only={eval0['code_only_pct']}% | exec={eval0['exec_pct']}% | clarify={eval0['clarify_pct']}% | resume={eval0['resume_pct']}% | env={eval0['env_pct']}% | solved={eval0['solve_pct']}% ({eval0['exact_solved']}/{eval0['evaluated']})", flush=True)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.steps, eta_min=8e-5)
     t0 = time.monotonic()
     N = in_data.size(0)
     for step in range(1, args.steps + 1):
@@ -423,18 +588,19 @@ def main():
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
-        if step in (1, 300, 600, 900, args.steps):
+        scheduler.step()
+        if step in (1, 450, 900, 1350, args.steps):
             print(f"  pretrain step {step:4d}/{args.steps} | loss={loss.item():.4f} | {time.monotonic() - t0:.1f}s", flush=True)
 
     eval1 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
-    print(f"[STAGE 1 PRETRAIN] route={eval1['route_pct']}% | code_only={eval1['code_only_pct']}% | exec={eval1['exec_pct']}% | clarify={eval1['clarify_pct']}% ({eval1['clarify_ok']}/{eval1['clarify_total']}) | solved={eval1['solve_pct']}% ({eval1['exact_solved']}/{eval1['evaluated']})", flush=True)
+    print(f"[STAGE 1 PRETRAIN] route={eval1['route_pct']}% | code_only={eval1['code_only_pct']}% | exec={eval1['exec_pct']}% | clarify={eval1['clarify_pct']}% | resume={eval1['resume_pct']}% | env={eval1['env_pct']}% | solved={eval1['solve_pct']}% ({eval1['exact_solved']}/{eval1['evaluated']})", flush=True)
 
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     best_eval = eval1
     if args.rl_steps > 0:
-        avg_r = rl_execution_tune(model, tok, device, masks["code"], rl_steps=args.rl_steps, group_k=4, lr=5e-5, kl_beta=0.15, seed=args.seed)
+        avg_r = rl_execution_tune(model, tok, device, masks["code"], rl_steps=args.rl_steps, group_k=4, lr=5e-5, kl_beta=0.15, seed=args.seed, repair_log_path=repair_log_path)
         eval2 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
-        print(f"[STAGE 2 EXEC-RL]  avg_reward={avg_r} | route={eval2['route_pct']}% | code_only={eval2['code_only_pct']}% | exec={eval2['exec_pct']}% | clarify={eval2['clarify_pct']}% | solved={eval2['solve_pct']}% ({eval2['exact_solved']}/{eval2['evaluated']})", flush=True)
+        print(f"[STAGE 2 EXEC-RL]  avg_reward={avg_r} | route={eval2['route_pct']}% | resume={eval2['resume_pct']}% | env={eval2['env_pct']}% | solved={eval2['solve_pct']}% ({eval2['exact_solved']}/{eval2['evaluated']})", flush=True)
         if eval2["solve_pct"] >= best_eval["solve_pct"]:
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             best_eval = eval2
@@ -442,11 +608,15 @@ def main():
             model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
             print(f"[BEST CHECKPOINT]  kept Stage 1 ({best_eval['solve_pct']}% >= Stage 2 {eval2['solve_pct']}%)", flush=True)
 
-    torch.save({"model": best_state, "vocab_size": tok.vocab_size, "params": n_params, "best_solve_pct": best_eval["solve_pct"]}, ckpt_path)
+    torch.save({"model": best_state, "vocab_size": tok.vocab_size, "block_size": block_size, "params": n_params, "best_solve_pct": best_eval["solve_pct"]}, ckpt_path)
     print(f"Saved checkpoint -> {ckpt_path}")
-    print("\n=== Dual-Channel Held-Out Samples ===")
+    print("\n=== Unified Held-Out Samples ===")
     for s in best_eval["samples"]:
         print(f"[{s['kind']}] ({s['channel']}) {s['prompt']!r}")
+        if s["env_probe"]:
+            print(f"  ENV_PROBE: {s['env_probe']!r} -> {s['env_obs']!r}")
+        if s["assert_code"]:
+            print(f"  ASSERT: {s['assert_code']!r}")
         if s["code"]:
             print(f"  CODE: {s['code']!r} -> rc={s['rc']} out={s['out']!r} (exp={s['expected']!r})")
         print(f"  SAY:  {s['say']!r}")

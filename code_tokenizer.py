@@ -11,12 +11,15 @@ channel-specific decoding masks:
 
 SPECIAL_TOKENS = ["<PAD>", "<BOS>", "<EOS>", "<SEP>"]
 
-INPUT_ONLY_MARKERS = ["# ASK: "]
+INPUT_ONLY_MARKERS = ["# ASK: ", "# ANS: ", "# ENV: "]
 
 CODE_TOKENS = [
     "# CODE:\n",
     "# CMD: ",
     "# Q_HUMAN: ",
+    "# Q_ENV: ",
+    "# Q_SELF:\n",
+    "# ASSERT:\n",
     "# SAY: ",
     "# OBS: ",
     "# TRY:\n",
@@ -24,6 +27,7 @@ CODE_TOKENS = [
     "# FIX:\n",
     "# OUT: ",
     "# RC: ",
+    "AssertionError",
     "ZeroDivisionError",
     "SyntaxError",
     "IndexError",
@@ -31,6 +35,8 @@ CODE_TOKENS = [
     "TypeError",
     "NameError",
     "KeyError",
+    "def solve(",
+    "assert ",
     "probe_sample.txt",
     "s12_stream.txt",
     "spes_py ",
@@ -114,27 +120,35 @@ class CodeOnlyTokenizer:
         self.code_hdr_id = self.tok_to_id["# CODE:\n"]
         self.cmd_hdr_id = self.tok_to_id["# CMD: "]
         self.qhuman_hdr_id = self.tok_to_id["# Q_HUMAN: "]
+        self.qenv_hdr_id = self.tok_to_id["# Q_ENV: "]
+        self.qself_hdr_id = self.tok_to_id["# Q_SELF:\n"]
+        self.assert_hdr_id = self.tok_to_id["# ASSERT:\n"]
         self.say_hdr_id = self.tok_to_id["# SAY: "]
         self.fix_hdr_id = self.tok_to_id["# FIX:\n"]
 
         self._multi = sorted(INPUT_ONLY_MARKERS + CODE_TOKENS, key=len, reverse=True)
 
         n_vocab = len(self.id_to_tok)
+        input_marker_ids = [self.tok_to_id[m] for m in INPUT_ONLY_MARKERS]
         # 1. Strict Code-Only output mask (forbids UTF-8 bytes & language headers)
         self.output_allowed = [True] * n_vocab
-        for idx in (self.pad_id, self.bos_id, self.tok_to_id["# ASK: "], self.qhuman_hdr_id, self.say_hdr_id):
+        for idx in [self.pad_id, self.bos_id, self.qhuman_hdr_id, self.say_hdr_id] + input_marker_ids:
             self.output_allowed[idx] = False
         for idx in range(self.byte_tok_start, n_vocab):
             self.output_allowed[idx] = False
 
         # 2. Natural-language output mask (for # Q_HUMAN: and # SAY: channels)
         self.lang_allowed = [True] * n_vocab
-        for idx in (self.pad_id, self.bos_id, self.tok_to_id["# ASK: "], self.code_hdr_id, self.cmd_hdr_id, self.qhuman_hdr_id, self.say_hdr_id, self.fix_hdr_id):
+        for idx in [
+            self.pad_id, self.bos_id, self.code_hdr_id, self.cmd_hdr_id,
+            self.qhuman_hdr_id, self.qenv_hdr_id, self.qself_hdr_id,
+            self.assert_hdr_id, self.say_hdr_id, self.fix_hdr_id,
+        ] + input_marker_ids:
             self.lang_allowed[idx] = False
 
-        # 3. 1-token channel router mask right after # ASK: ...\n
+        # 3. 1-token channel router mask right after # ASK: / # ANS: / # ENV:
         self.router_allowed = [False] * n_vocab
-        for idx in (self.code_hdr_id, self.cmd_hdr_id, self.qhuman_hdr_id):
+        for idx in (self.code_hdr_id, self.cmd_hdr_id, self.qhuman_hdr_id, self.qenv_hdr_id, self.assert_hdr_id):
             self.router_allowed[idx] = True
 
     @property
