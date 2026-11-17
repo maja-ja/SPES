@@ -38,6 +38,13 @@
 #define MMIO_PEER_TX         0xF03C
 #define MMIO_SEED            0xF040
 #define MMIO_SNAP_SAVE       0xF044
+#define MMIO_DUAL_CHANNEL    0xF048
+#define MMIO_DUAL_ASSERT     0xF04C
+#define MMIO_DUAL_FAULTS     0xF050
+
+#define DUAL_CH_LEGACY  0u
+#define DUAL_CH_INQUIRY 1u
+#define DUAL_CH_LOCKED  2u
 
 #define ARENA_STACK_MIN 0xE000
 #define ARENA_STACK_MAX 0xE7FC
@@ -115,6 +122,9 @@ typedef struct {
     struct sockaddr_in peer_udp_dst;
     bool has_udp_dst;
     uint32_t seed;
+    uint32_t dual_channel;
+    uint32_t dual_assert_ok;
+    uint32_t dual_faults;
     const char *snap_dump_path;
     uint8_t mem[MEM_SIZE];
 } VM;
@@ -263,6 +273,19 @@ static void trigger_fault(VM *vm, const char *kind, uint32_t addr) {
 }
 
 static bool check_write_bounds(VM *vm, uint32_t addr, uint32_t size) {
+    if (vm->dual_channel == DUAL_CH_INQUIRY) {
+        if (addr == MMIO_UART_TX || addr == MMIO_SYS_HALT ||
+            addr == MMIO_DUAL_CHANNEL || addr == MMIO_DUAL_ASSERT) {
+            return true;
+        }
+        uint32_t end = (size <= MEM_SIZE && addr <= MEM_SIZE - size) ? (addr + size - 1) : MEM_SIZE;
+        bool on_stack = (addr >= ARENA_STACK_MIN && end <= 0xEFFFu);
+        if (!on_stack) {
+            vm->dual_faults++;
+            trigger_fault(vm, "Dual-Channel Inquiry read-only violation", addr);
+            return false;
+        }
+    }
     if (!is_arena_active(vm)) return true;
     if (addr == MMIO_UART_TX && vm->arena_allow_io != 0) return true;
     if (addr >= 0xF000) {
@@ -331,6 +354,15 @@ static uint32_t mem_read32(VM *vm, uint32_t addr) {
     if (addr == MMIO_SEED) {
         return vm->seed;
     }
+    if (addr == MMIO_DUAL_CHANNEL) {
+        return vm->dual_channel;
+    }
+    if (addr == MMIO_DUAL_ASSERT) {
+        return vm->dual_assert_ok;
+    }
+    if (addr == MMIO_DUAL_FAULTS) {
+        return vm->dual_faults;
+    }
     if (addr + 3 >= MEM_SIZE) {
         trigger_fault(vm, "Read32 out of bounds", addr);
         return 0;
@@ -373,6 +405,23 @@ static void mem_write32(VM *vm, uint32_t addr, uint32_t val) {
         if (val != 0 && vm->snap_dump_path) {
             save_snapshot(vm, vm->snap_dump_path);
         }
+        return;
+    }
+    if (addr == MMIO_DUAL_ASSERT) {
+        if (val == 0) {
+            vm->dual_assert_ok = 0;
+            trigger_fault(vm, "Dual-Channel assertion failed", addr);
+        } else {
+            vm->dual_assert_ok = 1;
+        }
+        return;
+    }
+    if (addr == MMIO_DUAL_CHANNEL) {
+        if (val == DUAL_CH_LOCKED && vm->dual_assert_ok == 0) {
+            trigger_fault(vm, "Dual-Channel Lock denied (assert unverified)", addr);
+            return;
+        }
+        vm->dual_channel = val;
         return;
     }
     if (addr == MMIO_PEER_TX) {

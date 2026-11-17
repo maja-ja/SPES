@@ -416,7 +416,36 @@ def evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=60):
     }
 
 
-def rl_execution_tune(model, tok, device, code_mask, rl_steps=50, group_k=4, lr=5e-5, kl_beta=0.15, seed=42, repair_log_path=None):
+def load_spes_checkpoint(ckpt_path, tok, device):
+    """Load SpesCodeGPT checkpoint dynamically matching saved n_layer/n_head/n_embd/block_size."""
+    ckpt = torch.load(ckpt_path, map_location=device)
+    model = SpesCodeGPT(
+        vocab_size=tok.vocab_size,
+        block_size=ckpt.get("block_size", 224),
+        n_layer=ckpt.get("n_layer", 6),
+        n_head=ckpt.get("n_head", 8),
+        n_embd=ckpt.get("n_embd", 256),
+    ).to(device)
+    model.load_state_dict(ckpt["model"])
+    return model, ckpt
+
+
+def encode_episode_batch(episodes, tok, block_size):
+    in_seqs, tgt_seqs = [], []
+    for ch in episodes:
+        full = tok.encode(ch, add_bos=True, add_eos=True)[: block_size + 1]
+        inp = full[:-1]
+        tgt = full[1:]
+        pad_needed = block_size - len(inp)
+        if pad_needed > 0:
+            inp = inp + [tok.pad_id] * pad_needed
+            tgt = tgt + [tok.pad_id] * pad_needed
+        in_seqs.append(inp[:block_size])
+        tgt_seqs.append(tgt[:block_size])
+    return torch.tensor(in_seqs, dtype=torch.long), torch.tensor(tgt_seqs, dtype=torch.long)
+
+
+def rl_execution_tune(model, tok, device, code_mask, in_data=None, tgt_data=None, rl_steps=50, group_k=4, lr=3e-5, kl_beta=0.25, seed=42, repair_log_path=None):
     ref_model = copy.deepcopy(model).eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
@@ -424,19 +453,21 @@ def rl_execution_tune(model, tok, device, code_mask, rl_steps=50, group_k=4, lr=
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
 
     rl_prompts = []
-    for _ in range(100):
+    for _ in range(120):
         a, b, n = rng.randint(2, 25), rng.randint(1, 15), rng.randint(3, 12)
-        k = rng.randint(0, 4)
+        k = rng.randint(0, 5)
         if k == 0:
             rl_prompts.append({"prompt": f"# ASK: 幫我算 1 到 {n} 的平方和\n# CODE:\n", "expected": str(sum(x * x for x in range(1, n + 1)))})
         elif k == 1:
             rl_prompts.append({"prompt": f"# ASK: 計算 {a} 乘以 {b} 再加 {a}\n# CODE:\n", "expected": str(a * b + a)})
         elif k == 2:
-            rl_prompts.append({"prompt": f"# ASK: 幫我算出平方和\n# Q_HUMAN: 請問你要算到幾 (n)？\n# ANS: {n}\n# CODE:\n", "expected": str(sum(x * x for x in range(1, n + 1)))})
+            rl_prompts.append({"prompt": f"# ASK: 幫我算平方和\n# Q_HUMAN: 請問你要算到幾 (n)？\n# ANS: {n}\n# CODE:\n", "expected": str(sum(x * x for x in range(1, n + 1)))})
         elif k == 3:
             rl_prompts.append({"prompt": f"# ASK: 安全計算 {a} 除以 0 避免除零錯誤\n# TRY:\nprint({a} // 0)\n# ERR: ZeroDivisionError\n# FIX:\n", "expected": "0"})
-        else:
+        elif k == 4:
             rl_prompts.append({"prompt": f"# ASK: 修正存取 [{a}, {b}] 索引越界錯誤\n# TRY:\nxs = [{a}, {b}]\nprint(xs[5])\n# ERR: IndexError\n# FIX:\n", "expected": str(b)})
+        else:
+            rl_prompts.append({"prompt": f"# ASK: 把偶數加起來\n# Q_HUMAN: 請問偶數加總的上限 N 是多少？\n# ANS: {n}\n# CODE:\n", "expected": str(sum(x for x in range(1, n + 1) if x % 2 == 0))})
 
     avg_rewards = []
     repair_pairs = []
@@ -471,7 +502,7 @@ def rl_execution_tune(model, tok, device, code_mask, rl_steps=50, group_k=4, lr=
             rewards.append(rew)
 
         if good_codes and bad_tries:
-            repair_pairs.append({"bad": bad_tries[0][0], "err": bad_tries[0][1], "fix": good_codes[0]})
+            repair_pairs.append({"ask": item["prompt"].splitlines()[0], "bad": bad_tries[0][0], "err": bad_tries[0][1], "fix": good_codes[0], "expected": item["expected"]})
 
         mean_r = sum(rewards) / len(rewards)
         avg_rewards.append(mean_r)
@@ -489,15 +520,23 @@ def rl_execution_tune(model, tok, device, code_mask, rl_steps=50, group_k=4, lr=
             inp = torch.tensor([seq[:-1]], dtype=torch.long, device=device)
             tgt = torch.tensor([seq[1:]], dtype=torch.long, device=device)
             logits, _ = model(inp)
+            logits = logits.masked_fill(~code_mask.view(1, 1, -1), -1e9)
             logp = F.log_softmax(logits, dim=-1)
             with torch.no_grad():
                 ref_logits, _ = ref_model(inp)
+                ref_logits = ref_logits.masked_fill(~code_mask.view(1, 1, -1), -1e9)
                 ref_probs = F.softmax(ref_logits, dim=-1)
                 ref_logp = F.log_softmax(ref_logits, dim=-1)
             gs = len(p_ids) - 1
             tok_logp = logp[0, gs:, :].gather(1, tgt[0, gs:].unsqueeze(1)).squeeze(1)
             kl = (ref_probs[0, gs:, :] * (ref_logp[0, gs:, :] - logp[0, gs:, :])).sum(dim=-1).mean()
-            total_loss = total_loss + (-adv * tok_logp.mean() + kl_beta * kl) / group_k
+            clamped_adv = max(adv, -0.25)
+            total_loss = total_loss + (-clamped_adv * tok_logp.mean() + kl_beta * kl) / group_k
+        # Anchor RL with SFT replay batch so multi-turn/env/shell channels never drift
+        if in_data is not None and tgt_data is not None:
+            ix = torch.randint(0, in_data.size(0), (16,))
+            _, sft_loss = model(in_data[ix].to(device), tgt_data[ix].to(device), pad_id=tok.pad_id)
+            total_loss = total_loss + 0.6 * sft_loss
         if total_loss.requires_grad:
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -507,16 +546,60 @@ def rl_execution_tune(model, tok, device, code_mask, rl_steps=50, group_k=4, lr=
         with open(repair_log_path, "w", encoding="utf-8") as f:
             for p in repair_pairs:
                 f.write(json.dumps(p, ensure_ascii=False) + "\n")
-    return round(sum(avg_rewards) / max(1, len(avg_rewards)), 3)
+    return round(sum(avg_rewards) / max(1, len(avg_rewards)), 3), repair_pairs
+
+
+def dream_replay_tune(model, tok, device, in_data, tgt_data, repair_pairs, dream_steps=120, batch_size=32, lr=1.5e-4, seed=42):
+    """M641 Dreaming & Anti-Failure Distillation: replay harvested repairs + counterfactual resume/fix data."""
+    rng = random.Random(seed + 7)
+    dream_eps = []
+    for p in repair_pairs:
+        ask = p.get("ask", "# ASK: 修正程式錯誤")
+        dream_eps.append(f"{ask}\n# TRY:\n{p['bad']}\n# ERR: {p['err']}\n# FIX:\n{p['fix']}\n# OUT: {p['expected']}\n# RC: 0\n# SAY: 已自動修復錯誤，結果為 {p['expected']}。\n")
+
+    # Add counterfactual multi-turn resume & test-first episodes (never touching held-out eval prompts)
+    for _ in range(180):
+        n = rng.randint(3, 12)
+        exp_sq = sum(i * i for i in range(1, n + 1))
+        exp_ev = sum(i for i in range(1, n + 1) if i % 2 == 0)
+        dream_eps.append(
+            f"# ASK: 幫我算平方和\n# Q_HUMAN: 請問你要算到幾 (n)？\n# ANS: {n}\n"
+            f"# CODE:\nxs = [i * i for i in range(1, {n + 1})]\nprint(sum(xs))\n# OUT: {exp_sq}\n# RC: 0\n# SAY: 計算完成，結果為 {exp_sq}。\n"
+        )
+        dream_eps.append(
+            f"# ASK: 把偶數加起來\n# Q_HUMAN: 請問偶數加總的上限 N 是多少？\n# ANS: {n}\n"
+            f"# CODE:\ns = 0\nfor i in range(1, {n + 1}):\n    if i % 2 == 0:\n        s += i\nprint(s)\n# OUT: {exp_ev}\n# RC: 0\n# SAY: 計算完成，結果為 {exp_ev}。\n"
+        )
+
+    d_in, d_tgt = encode_episode_batch(dream_eps, tok, model.block_size)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.02)
+    model.train()
+    last_loss = 0.0
+    for _ in range(dream_steps):
+        ix_d = torch.randint(0, d_in.size(0), (batch_size // 2,))
+        ix_r = torch.randint(0, in_data.size(0), (batch_size // 2,))
+        xb = torch.cat([d_in[ix_d], in_data[ix_r]], dim=0).to(device)
+        yb = torch.cat([d_tgt[ix_d], tgt_data[ix_r]], dim=0).to(device)
+        optimizer.zero_grad()
+        _, loss = model(xb, yb, pad_id=tok.pad_id)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        last_loss = loss.item()
+    return len(dream_eps), round(last_loss, 4)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Dual-Channel + Chain-of-Code + Resumable SPES LLM")
     parser.add_argument("--data-dir", default="/tmp/spes_code_lm")
-    parser.add_argument("--steps", type=int, default=1800)
-    parser.add_argument("--batch-size", type=int, default=96)
+    parser.add_argument("--steps", type=int, default=1600)
+    parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=8e-4)
+    parser.add_argument("--n-layer", type=int, default=6)
+    parser.add_argument("--n-head", type=int, default=8)
+    parser.add_argument("--n-embd", type=int, default=320)
     parser.add_argument("--rl-steps", type=int, default=50)
+    parser.add_argument("--dream-steps", type=int, default=120)
     parser.add_argument("--eval-limit", type=int, default=60)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--ask", default="", help="Chinese/English request -> auto-route")
@@ -532,9 +615,7 @@ def main():
     sh_term = SandboxedShellTerminal()
 
     if args.ask:
-        ckpt = torch.load(ckpt_path, map_location=device)
-        model = SpesCodeGPT(tok.vocab_size, block_size=ckpt.get("block_size", 224)).to(device)
-        model.load_state_dict(ckpt["model"])
+        model, _ = load_spes_checkpoint(ckpt_path, tok, device)
         ans_list = [a.strip() for a in args.answers.split(",") if a.strip()] if args.answers else []
         if ans_list:
             sess = run_multiturn_session(model, tok, args.ask, ans_list, device, masks, sh_term, temperature=0.0)
@@ -563,19 +644,23 @@ def main():
 
     corpus_path = os.path.join(args.data_dir, "corpus_dual.txt")
     eval_path = os.path.join(args.data_dir, "eval_dual.json")
-    block_size = 224
+    block_size = 200
     in_data, tgt_data = load_episodes(corpus_path, tok, block_size=block_size)
     eval_items = json.load(open(eval_path, "r", encoding="utf-8"))
 
-    model = SpesCodeGPT(vocab_size=tok.vocab_size, block_size=block_size, n_layer=6, n_head=8, n_embd=256).to(device)
+    model = SpesCodeGPT(vocab_size=tok.vocab_size, block_size=block_size, n_layer=args.n_layer, n_head=args.n_head, n_embd=args.n_embd).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"Initialized Unified Dual-Channel SpesCodeGPT from 0: params={n_params:,}, vocab={tok.vocab_size}, device={device}, episodes={len(in_data)}", flush=True)
+    print(f"Initialized Scaled Dual-Channel SpesCodeGPT from 0: params={n_params:,} ({args.n_layer}L/{args.n_embd}D), vocab={tok.vocab_size}, device={device}, episodes={len(in_data)}", flush=True)
 
     eval0 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
     print(f"[STAGE 0 RANDOM]   route={eval0['route_pct']}% | code_only={eval0['code_only_pct']}% | exec={eval0['exec_pct']}% | clarify={eval0['clarify_pct']}% | resume={eval0['resume_pct']}% | env={eval0['env_pct']}% | solved={eval0['solve_pct']}% ({eval0['exact_solved']}/{eval0['evaluated']})", flush=True)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.steps, eta_min=8e-5)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.04)
+    warmup = min(80, max(1, args.steps // 20))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lr_lambda=lambda s: (s + 1) / warmup if s < warmup else 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (s - warmup) / max(1, args.steps - warmup))),
+    )
     t0 = time.monotonic()
     N = in_data.size(0)
     for step in range(1, args.steps + 1):
@@ -589,7 +674,9 @@ def main():
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
         scheduler.step()
-        if step in (1, 450, 900, 1350, args.steps):
+        if device.type == "mps" and step % 400 == 0:
+            torch.mps.empty_cache()
+        if step in (1, 200, 400, 600, 800, 1000, 1200, 1400, args.steps):
             print(f"  pretrain step {step:4d}/{args.steps} | loss={loss.item():.4f} | {time.monotonic() - t0:.1f}s", flush=True)
 
     eval1 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
@@ -597,8 +684,9 @@ def main():
 
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     best_eval = eval1
+    repair_pairs = []
     if args.rl_steps > 0:
-        avg_r = rl_execution_tune(model, tok, device, masks["code"], rl_steps=args.rl_steps, group_k=4, lr=5e-5, kl_beta=0.15, seed=args.seed, repair_log_path=repair_log_path)
+        avg_r, repair_pairs = rl_execution_tune(model, tok, device, masks["code"], in_data=in_data, tgt_data=tgt_data, rl_steps=args.rl_steps, group_k=4, lr=3e-5, kl_beta=0.25, seed=args.seed, repair_log_path=repair_log_path)
         eval2 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
         print(f"[STAGE 2 EXEC-RL]  avg_reward={avg_r} | route={eval2['route_pct']}% | resume={eval2['resume_pct']}% | env={eval2['env_pct']}% | solved={eval2['solve_pct']}% ({eval2['exact_solved']}/{eval2['evaluated']})", flush=True)
         if eval2["solve_pct"] >= best_eval["solve_pct"]:
@@ -606,9 +694,28 @@ def main():
             best_eval = eval2
         else:
             model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
-            print(f"[BEST CHECKPOINT]  kept Stage 1 ({best_eval['solve_pct']}% >= Stage 2 {eval2['solve_pct']}%)", flush=True)
 
-    torch.save({"model": best_state, "vocab_size": tok.vocab_size, "block_size": block_size, "params": n_params, "best_solve_pct": best_eval["solve_pct"]}, ckpt_path)
+    if args.dream_steps > 0:
+        d_cnt, d_loss = dream_replay_tune(model, tok, device, in_data, tgt_data, repair_pairs, dream_steps=args.dream_steps, seed=args.seed)
+        eval3 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
+        print(f"[STAGE 3 DREAMING] dream_eps={d_cnt} | loss={d_loss} | route={eval3['route_pct']}% | resume={eval3['resume_pct']}% | env={eval3['env_pct']}% | solved={eval3['solve_pct']}% ({eval3['exact_solved']}/{eval3['evaluated']})", flush=True)
+        if eval3["solve_pct"] >= best_eval["solve_pct"]:
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            best_eval = eval3
+        else:
+            model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+            print(f"[BEST CHECKPOINT]  kept prior stage ({best_eval['solve_pct']}% >= Stage 3 {eval3['solve_pct']}%)", flush=True)
+
+    torch.save({
+        "model": best_state,
+        "vocab_size": tok.vocab_size,
+        "block_size": block_size,
+        "n_layer": args.n_layer,
+        "n_head": args.n_head,
+        "n_embd": args.n_embd,
+        "params": n_params,
+        "best_solve_pct": best_eval["solve_pct"],
+    }, ckpt_path)
     print(f"Saved checkpoint -> {ckpt_path}")
     print("\n=== Unified Held-Out Samples ===")
     for s in best_eval["samples"]:

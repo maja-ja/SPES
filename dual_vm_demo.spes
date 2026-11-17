@@ -1,0 +1,94 @@
+; ============================================================================
+; dual_vm_demo.spes - Hardware Dual-Channel Proof on SPES-32 VM
+;
+; Demonstrates native VM-level separation between:
+;   1. CH_INQUIRY (MMIO_DUAL_CHANNEL = 1): hardware write-protects RAM
+;   2. MMIO_DUAL_ASSERT (0xF04C = 1): prerequisite gate before locking
+;   3. CH_LOCKED  (MMIO_DUAL_CHANNEL = 2): deterministic RAM commit allowed
+; ============================================================================
+
+.org 0x0008
+    .word fault_trap            ; IVT_FAULT handler
+
+.org 0x1000
+_start:
+    LDI SP, 0xEFFC
+    LDI R10, 0xF000             ; MMIO_UART_TX
+    LDI R11, 0xF048             ; MMIO_DUAL_CHANNEL
+    LDI R12, 0xF04C             ; MMIO_DUAL_ASSERT
+    LDI R13, 0xF050             ; MMIO_DUAL_FAULTS
+
+    ; Step 1: Enter INQUIRY Read-Only Channel (1)
+    LDI R1, 1
+    ST [R11], R1
+    LDI R1, msg_inq
+    CALL puts
+
+    ; Step 2: Test A - Illegal RAM write during INQUIRY (should HW trap!)
+    LDI R14, after_trap_a       ; Resume PC after fault_trap
+    LDI R2, 0x3000
+    LDI R3, 0xBAD
+    ST [R2], R3                 ; <-- Hardware must fault here!
+    LDI R1, msg_fail
+    CALL puts
+    HLT
+
+after_trap_a:
+    ; Step 3: Test B - Attempt CH_LOCKED (2) before MMIO_DUAL_ASSERT (should trap!)
+    LDI R14, after_trap_b
+    LDI R2, 2
+    ST [R11], R2                ; <-- Hardware must deny lock without assert!
+    LDI R1, msg_fail
+    CALL puts
+    HLT
+
+after_trap_b:
+    ; Step 4: Verify precondition -> set MMIO_DUAL_ASSERT = 1 -> enter LOCKED (2)
+    LDI R2, 1
+    ST [R12], R2                ; Assert OK!
+    LDI R2, 2
+    ST [R11], R2                ; Enter CH_LOCKED!
+
+    ; Step 5: Deterministic RAM write now succeeds in CH_LOCKED!
+    LDI R2, 0x3000
+    LDI R3, 0xCAFE
+    ST [R2], R3
+    LD R4, [R2]
+    LDI R5, 0xCAFE
+    CMP R4, R5
+    JNE commit_err
+
+    ; Check hardware trap counter (MMIO_DUAL_FAULTS >= 1)
+    LD R6, [R13]
+    CMPI R6, 1
+    JLT commit_err
+
+    LDI R1, msg_locked
+    CALL puts
+    HLT
+
+commit_err:
+    LDI R1, msg_fail
+    CALL puts
+    HLT
+
+fault_trap:
+    LDI R1, msg_trap
+    CALL puts
+    PUSH R14
+    RET
+
+puts:
+    LDB R2, [R1]
+    CMPI R2, 0
+    JEQ puts_done
+    ST [R10], R2
+    ADDI R1, R1, 1
+    JMP puts
+puts_done:
+    RET
+
+msg_inq:    .asciz "[SPES-32 INQUIRY] Hardware RAM write-lock active (CH=1)\n"
+msg_trap:   .asciz "[SPES-32 HW-TRAP] Blocked illegal write / premature lock\n"
+msg_locked: .asciz "[SPES-32 LOCKED] Assert verified -> RAM[0x3000]=0xCAFE committed\n"
+msg_fail:   .asciz "[SPES-32 ERROR] Unexpected execution path\n"

@@ -1,7 +1,7 @@
 CC = clang
 CFLAGS = -O2 -Wall -Wextra
 
-all: vm os.bin spes.bin chem.bin protocell.bin genetics.bin
+all: vm os.bin spes.bin chem.bin protocell.bin genetics.bin dual_vm_demo.bin
 
 vm: vm.c
 	$(CC) $(CFLAGS) -o vm vm.c
@@ -21,10 +21,13 @@ protocell.bin: protocell.spes asm.py
 genetics.bin: genetics.spes asm.py
 	python3 asm.py genetics.spes genetics.bin
 
+dual_vm_demo.bin: dual_vm_demo.spes asm.py
+	python3 asm.py dual_vm_demo.spes dual_vm_demo.bin
+
 run: all
 	./vm spes.bin
 
 clean:
-	rm -f vm os.bin spes.bin chem.bin protocell.bin genetics.bin
+	rm -f vm os.bin spes.bin chem.bin protocell.bin genetics.bin dual_vm_demo.bin
 
 .PHONY: all run clean

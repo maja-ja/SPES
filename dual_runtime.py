@@ -128,7 +128,7 @@ class DualProgramContext:
         if not cond:
             self.trace.append(("INQUIRY_ASSERT_FAIL", message))
             raise AssertionError(message)
-        self.trace.append(("INQUIRY_ASSERT_OK", message))
+        self.trace.append(("INQUIRY_ASSERT_OK", "verified"))
 
     def commit_locked(self, fn):
         """Enter Locked-Exec channel only after all Inquiry calls succeed without suspending."""
@@ -149,11 +149,11 @@ MUTATING_METHODS = {"append", "extend", "insert", "pop", "remove", "clear", "wri
 FORBIDDEN_INQUIRY_CALLS = {"open", "exec", "eval", "system", "popen"}
 
 
-def verify_dual_ast(fn):
+def verify_dual_ast(fn, source=None):
     """Static AST verifier proving Inquiry (read-only + q_assert) precedes Locked-Exec."""
-    src = textwrap.dedent(inspect.getsource(fn))
+    src = textwrap.dedent(source if source is not None else inspect.getsource(fn))
     tree = ast.parse(src)
-    fn_node = tree.body[0]
+    fn_node = next((n for n in tree.body if isinstance(n, ast.FunctionDef)), tree.body[0])
     saw_assert = False
     saw_commit = False
 

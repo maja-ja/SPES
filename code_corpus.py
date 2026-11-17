@@ -109,7 +109,7 @@ def build_clarify_and_resume_episodes(rng, count=2400):
         else:
             asks = _zh_variants(verbs, cores, tails)
             ask = rng.choice(asks)
-            if i % 2 == 0:
+            if i % 3 == 0:
                 train_eps.append(f"# ASK: {ask}\n# Q_HUMAN: {q_text}\n")
             else:
                 say = f"計算完成，結果為 {out}。"

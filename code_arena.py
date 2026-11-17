@@ -23,9 +23,26 @@ import time
 import torch
 import torch.nn.functional as F
 
-from code_lm import SpesCodeGPT, build_masks, extract_code_block
+from code_lm import SpesCodeGPT, build_masks, extract_code_block, load_spes_checkpoint
 from code_tokenizer import CodeOnlyTokenizer
 from dual_runtime import run_py_verified
+
+
+def spes_entropy_bytes(seed=42):
+    """M701: Sample deterministic non-linear SPES bitfield bytes from spes.bin (or fallback RNG)."""
+    spes_path = os.path.join(os.path.dirname(__file__), "spes.bin")
+    if os.path.exists(spes_path):
+        data = open(spes_path, "rb").read()
+        if len(data) >= 256:
+            # Fold live code-field bytes into a 64-entry entropy ring
+            ring = []
+            acc = seed & 0xFF
+            for idx in range(0, min(len(data), 4096), 64):
+                acc = (acc ^ data[idx] ^ ((data[idx + 17] + idx) & 0xFF)) & 0xFF
+                ring.append(acc)
+            return ring
+    r = random.Random(seed)
+    return [r.randint(0, 255) for _ in range(64)]
 
 
 def parse_questioner_challenge(raw_text):
@@ -161,29 +178,40 @@ def evaluate_adversarial_edge(solver, tok, eval_tasks, device, code_mask):
     }
 
 
+def run_live_duel(questioner, solver, tok, device, code_mask, q_prompt="# Q_SELF:\n", q_temp=0.75):
+    """Run one pure-code Questioner <-> Solver duel round and return structured transcript."""
+    questioner.eval()
+    qp_ids = tok.encode(q_prompt, add_bos=True, add_eos=False)
+    qx = torch.tensor([qp_ids], dtype=torch.long, device=device)
+    q_out = questioner.generate(qx, max_new_tokens=96, temperature=q_temp, stop_ids=(tok.eos_id, tok.sep_id), output_mask=code_mask)
+    q_seq = q_out[0].tolist()
+    raw_q = q_prompt + tok.decode(q_seq[len(qp_ids) :], skip_special=True)
+    ch = parse_questioner_challenge(raw_q)
+    valid = verify_questioner_challenge(ch)
+    if not valid:
+        return {"valid": False, "raw_q": raw_q, "ch": ch, "q_seq": q_seq, "qp_len": len(qp_ids)}
+    s_res = solve_with_repair(solver, tok, ch["task"], ch["pub"], ch["edge"], device, code_mask, temperature=0.4, allow_repair=True)
+    return {"valid": True, "raw_q": raw_q, "ch": ch, "q_seq": q_seq, "qp_len": len(qp_ids), "s_res": s_res}
+
+
 def main():
     parser = argparse.ArgumentParser(description="M301 Questioner <-> Solver Pure-Code Adversarial Arena")
     parser.add_argument("--data-dir", default="/tmp/spes_code_lm")
-    parser.add_argument("--rounds", type=int, default=24)
+    parser.add_argument("--rounds", type=int, default=20)
     parser.add_argument("--group-k", type=int, default=3)
     parser.add_argument("--lr", type=float, default=6e-5)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
-    rng = random.Random(args.seed)
+    entropy_ring = spes_entropy_bytes(args.seed)
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     tok = CodeOnlyTokenizer()
     masks = build_masks(tok, device)
 
     ckpt_path = os.path.join(args.data_dir, "code_lm_dual.pt")
-    ckpt = torch.load(ckpt_path, map_location=device)
-    bs = ckpt.get("block_size", 224)
-
-    questioner = SpesCodeGPT(tok.vocab_size, block_size=bs).to(device)
-    questioner.load_state_dict(ckpt["model"])
-    solver = SpesCodeGPT(tok.vocab_size, block_size=bs).to(device)
-    solver.load_state_dict(ckpt["model"])
+    questioner, ckpt = load_spes_checkpoint(ckpt_path, tok, device)
+    solver, _ = load_spes_checkpoint(ckpt_path, tok, device)
 
     ref_q = copy.deepcopy(questioner).eval()
     ref_s = copy.deepcopy(solver).eval()
@@ -195,7 +223,6 @@ def main():
     opt_s = torch.optim.AdamW(solver.parameters(), lr=args.lr, weight_decay=0.01)
 
     eval_tasks = json.load(open(os.path.join(args.data_dir, "eval_arena.json"), "r", encoding="utf-8"))
-    # Add unseen hidden adversarial variants
     eval_tasks = eval_tasks + [
         {"task": "safe_div(a, b)", "pub": "assert solve(20, 4) == 5", "edge": "assert solve(99, 0) == 0"},
         {"task": "max_safe(xs)", "pub": "assert solve([-5, -2, -9]) == -2", "edge": "assert solve([]) == 0"},
@@ -205,7 +232,7 @@ def main():
     ]
 
     before = evaluate_adversarial_edge(solver, tok, eval_tasks, device, masks["code"])
-    print(f"[ARENA BEFORE] Solver Round-1={before['r1_pct']}% ({before['r1_pass']}/{before['total']}) | Post-Repair={before['post_repair_pct']}% ({before['post_repair_pass']}/{before['total']})", flush=True)
+    print(f"[ARENA BEFORE] Solver Round-1={before['r1_pct']}% ({before['r1_pass']}/{before['total']}) | Post-Repair={before['post_repair_pct']}% ({before['post_repair_pass']}/{before['total']}) | spes_entropy_bytes={len(entropy_ring)}", flush=True)
 
     q_prefix_choices = [
         "# Q_SELF:\n",
@@ -222,28 +249,21 @@ def main():
     t0 = time.monotonic()
 
     for rnd in range(1, args.rounds + 1):
-        q_prompt = q_prefix_choices[rnd % len(q_prefix_choices)]
-        qp_ids = tok.encode(q_prompt, add_bos=True, add_eos=False)
+        ent = entropy_ring[rnd % len(entropy_ring)]
+        q_prompt = q_prefix_choices[(rnd + ent) % len(q_prefix_choices)]
+        q_temp = 0.65 + (ent % 5) * 0.05
 
         q_rollouts, q_lens, q_rewards = [], [], []
         s_rollouts, s_lens, s_rewards = [], [], []
 
-        questioner.eval()
         for _ in range(args.group_k):
-            qx = torch.tensor([qp_ids], dtype=torch.long, device=device)
-            q_out = questioner.generate(qx, max_new_tokens=96, temperature=0.75, stop_ids=(tok.eos_id, tok.sep_id), output_mask=masks["code"])
-            q_seq = q_out[0].tolist()
-            raw_q = q_prompt + tok.decode(q_seq[len(qp_ids) :], skip_special=True)
-            ch = parse_questioner_challenge(raw_q)
-
-            if not verify_questioner_challenge(ch):
+            duel = run_live_duel(questioner, solver, tok, device, masks["code"], q_prompt=q_prompt, q_temp=q_temp)
+            if not duel["valid"]:
                 q_rew = -1.0
             else:
                 valid_challenges += 1
-                s_res = solve_with_repair(
-                    solver, tok, ch["task"], ch["pub"], ch["edge"],
-                    device, masks["code"], temperature=0.5, allow_repair=True,
-                )
+                ch = duel["ch"]
+                s_res = duel["s_res"]
                 if s_res["round1"]:
                     q_rew = 0.2
                     s_rew = 1.5
@@ -273,8 +293,8 @@ def main():
                         "final_pass": s_res["passed"],
                     })
 
-            q_rollouts.append(q_seq)
-            q_lens.append(len(qp_ids))
+            q_rollouts.append(duel["q_seq"])
+            q_lens.append(duel["qp_len"])
             q_rewards.append(q_rew)
 
         qr_avg = grpo_step(questioner, ref_q, opt_q, q_rollouts, q_lens, q_rewards, kl_beta=0.15, device=device)
@@ -289,6 +309,10 @@ def main():
     torch.save({
         "questioner": questioner.state_dict(),
         "solver": solver.state_dict(),
+        "n_layer": ckpt.get("n_layer", 8),
+        "n_head": ckpt.get("n_head", 8),
+        "n_embd": ckpt.get("n_embd", 320),
+        "block_size": ckpt.get("block_size", 224),
         "before": {k: v for k, v in before.items() if k != "details"},
         "after": {k: v for k, v in after.items() if k != "details"},
     }, arena_ckpt)
