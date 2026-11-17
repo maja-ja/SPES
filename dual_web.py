@@ -10,11 +10,13 @@ Interactive browser UI integrating all 4 tracks:
 """
 
 import argparse
+import gc
 import json
 import os
 import re
 import subprocess
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import torch
@@ -284,9 +286,11 @@ refreshStatus();
 
 
 class StudioState:
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, device_name="cpu", idle_ttl=180):
         self.data_dir = data_dir
-        self.device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        self.device = torch.device(device_name if (device_name == "cpu" or torch.backends.mps.is_available()) else "cpu")
+        self.idle_ttl = idle_ttl
+        self.last_used = time.monotonic()
         self.tok = CodeOnlyTokenizer()
         self.masks = build_masks(self.tok, self.device)
         self.sh_term = SandboxedShellTerminal()
@@ -304,28 +308,74 @@ class StudioState:
         nl = sum(1 for k in sd if k.endswith(".ln1.weight"))
         m = SpesCodeGPT(self.tok.vocab_size, block_size=bs, n_layer=nl, n_head=8, n_embd=ne).to(self.device)
         m.load_state_dict(sd)
+        m.eval()
         return m
 
-    def ensure_models(self):
+    def unload_all(self):
+        changed = (self.model is not None or self.questioner is not None or self.solver is not None)
+        self.model = None
+        self.questioner = None
+        self.solver = None
+        if changed:
+            gc.collect()
+            if self.device.type == "mps":
+                torch.mps.empty_cache()
+        return changed
+
+    def _read_status_meta(self):
         dual_path = os.path.join(self.data_dir, "code_lm_dual.pt")
         arena_path = os.path.join(self.data_dir, "code_lm_arena.pt")
-        if os.path.exists(dual_path):
+        dual_exists = os.path.exists(dual_path)
+        arena_exists = os.path.exists(arena_path)
+        if dual_exists:
             mt = os.path.getmtime(dual_path)
-            if self.model is None or mt > self.model_mtime:
-                ckpt = torch.load(dual_path, map_location=self.device)
-                self.model = self._build_from_sd(ckpt["model"])
-                self.model_mtime = mt
+            if not self.model_meta or mt > self.model_mtime:
+                ckpt = torch.load(dual_path, map_location="cpu")
                 self.model_meta = {
-                    "params": ckpt.get("params", sum(p.numel() for p in self.model.parameters())),
+                    "params": ckpt.get("params", 0),
                     "best_solve_pct": ckpt.get("best_solve_pct", 0.0),
                 }
-        if os.path.exists(arena_path):
-            amt = os.path.getmtime(arena_path)
-            if self.questioner is None or amt > self.arena_mtime:
-                ack = torch.load(arena_path, map_location=self.device)
-                self.questioner = self._build_from_sd(ack["questioner"])
-                self.solver = self._build_from_sd(ack["solver"])
-                self.arena_mtime = amt
+                self.model_mtime = mt
+                del ckpt
+                gc.collect()
+        return dual_exists, arena_exists
+
+    def ensure_chat_model(self):
+        self.last_used = time.monotonic()
+        dual_path = os.path.join(self.data_dir, "code_lm_dual.pt")
+        if not os.path.exists(dual_path):
+            return False
+        mt = os.path.getmtime(dual_path)
+        if self.model is None or mt > self.model_mtime:
+            # Release arena models first so peak memory stays minimal
+            self.questioner = None
+            self.solver = None
+            ckpt = torch.load(dual_path, map_location=self.device)
+            self.model = self._build_from_sd(ckpt["model"])
+            self.model_mtime = mt
+            self.model_meta = {
+                "params": ckpt.get("params", sum(p.numel() for p in self.model.parameters())),
+                "best_solve_pct": ckpt.get("best_solve_pct", 0.0),
+            }
+            del ckpt
+            gc.collect()
+        return True
+
+    def ensure_arena_models(self):
+        self.last_used = time.monotonic()
+        arena_path = os.path.join(self.data_dir, "code_lm_arena.pt")
+        if not os.path.exists(arena_path):
+            return self.ensure_chat_model()
+        amt = os.path.getmtime(arena_path)
+        if self.questioner is None or amt > self.arena_mtime:
+            self.model = None
+            ack = torch.load(arena_path, map_location=self.device)
+            self.questioner = self._build_from_sd(ack["questioner"])
+            self.solver = self._build_from_sd(ack["solver"])
+            self.arena_mtime = amt
+            del ack
+            gc.collect()
+        return True
 
 
 def make_handler(state: StudioState):
@@ -355,25 +405,32 @@ def make_handler(state: StudioState):
                 self.wfile.write(raw)
             elif self.path == "/api/status":
                 with state.lock:
-                    state.ensure_models()
+                    dual_ok, arena_ok = state._read_status_meta()
                     self._json({
-                        "model_ready": state.model is not None,
-                        "arena_ready": state.questioner is not None,
+                        "model_ready": dual_ok,
+                        "arena_ready": arena_ok,
+                        "weights_loaded": (state.model is not None or state.questioner is not None),
+                        "device": state.device.type,
                         **state.model_meta,
                     })
             else:
                 self._json({"error": "Not found"}, 404)
 
         def do_POST(self):
+            if self.path == "/api/unload":
+                with state.lock:
+                    freed = state.unload_all()
+                return self._json({"unloaded": freed})
+
             if self.path == "/api/chat":
                 req = self._read_json()
                 ask = req.get("ask", "").strip()
                 answers = req.get("answers", [])
                 with state.lock:
-                    state.ensure_models()
-                    if state.model is None:
+                    if not state.ensure_chat_model():
                         return self._json({"error": "Checkpoint code_lm_dual.pt not ready yet"})
-                    sess = run_multiturn_session(state.model, state.tok, ask, answers, state.device, state.masks, state.sh_term, temperature=0.0)
+                    with torch.inference_mode():
+                        sess = run_multiturn_session(state.model, state.tok, ask, answers, state.device, state.masks, state.sh_term, temperature=0.0)
                     turns = [{k: v for k, v in t.items() if k != "trace"} for t in sess["turns"]]
                     return self._json({"status": sess["status"], "turns": turns})
 
@@ -400,12 +457,12 @@ def make_handler(state: StudioState):
                 req = self._read_json()
                 q_prompt = req.get("q_prompt", "# Q_SELF:\n")
                 with state.lock:
-                    state.ensure_models()
+                    if not state.ensure_arena_models():
+                        return self._json({"error": "Model checkpoint not ready yet"})
                     q_mod = state.questioner or state.model
                     s_mod = state.solver or state.model
-                    if q_mod is None or s_mod is None:
-                        return self._json({"error": "Model checkpoint not ready yet"})
-                    duel = run_live_duel(q_mod, s_mod, state.tok, state.device, state.masks["code"], q_prompt=q_prompt)
+                    with torch.inference_mode():
+                        duel = run_live_duel(q_mod, s_mod, state.tok, state.device, state.masks["code"], q_prompt=q_prompt)
                     if duel.get("s_res"):
                         duel["s_res"] = {k: v for k, v in duel["s_res"].items() if k not in ("seq",)}
                     duel.pop("q_seq", None)
@@ -422,16 +479,28 @@ def make_handler(state: StudioState):
     return Handler
 
 
+def _idle_watchdog(state: StudioState):
+    while True:
+        time.sleep(30)
+        if state.idle_ttl > 0 and (time.monotonic() - state.last_used) > state.idle_ttl:
+            with state.lock:
+                if (time.monotonic() - state.last_used) > state.idle_ttl:
+                    state.unload_all()
+
+
 def main():
     parser = argparse.ArgumentParser(description="SPES Dual-Channel Live Studio Web UI")
     parser.add_argument("--data-dir", default="/tmp/spes_code_lm")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8767)
+    parser.add_argument("--device", default="cpu", choices=["cpu", "mps"], help="cpu avoids ~1GB Metal GPU heap")
+    parser.add_argument("--idle-ttl", type=int, default=180, help="Auto-unload model weights after N idle seconds")
     args = parser.parse_args()
 
-    state = StudioState(args.data_dir)
+    state = StudioState(args.data_dir, device_name=args.device, idle_ttl=args.idle_ttl)
+    threading.Thread(target=_idle_watchdog, args=(state,), daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
-    print(f"SPES Dual-Channel Studio running at http://{args.host}:{args.port}", flush=True)
+    print(f"SPES Dual-Channel Studio ({args.device}, idle_ttl={args.idle_ttl}s) running at http://{args.host}:{args.port}", flush=True)
     srv.serve_forever()
 
 

@@ -662,14 +662,25 @@ def main():
         lr_lambda=lambda s: (s + 1) / warmup if s < warmup else 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (s - warmup) / max(1, args.steps - warmup))),
     )
     t0 = time.monotonic()
-    N = in_data.size(0)
+    lengths = (in_data != tok.pad_id).sum(dim=1)
+    short_idx = torch.nonzero(lengths <= 128, as_tuple=False).squeeze(1)
+    long_idx = torch.nonzero(lengths > 128, as_tuple=False).squeeze(1)
+    use_bf16 = (device.type == "mps")
     for step in range(1, args.steps + 1):
         model.train()
-        ix = torch.randint(0, N, (args.batch_size,))
-        xb = in_data[ix].to(device)
-        yb = tgt_data[ix].to(device)
+        if len(short_idx) >= args.batch_size and (step % 2 == 1 or len(long_idx) < args.batch_size):
+            pool, seq_len = short_idx, 128
+        else:
+            pool, seq_len = (long_idx if len(long_idx) >= args.batch_size else torch.arange(in_data.size(0))), block_size
+        ix = pool[torch.randint(0, len(pool), (args.batch_size,))]
+        xb = in_data[ix, :seq_len].to(device)
+        yb = tgt_data[ix, :seq_len].to(device)
         optimizer.zero_grad()
-        _, loss = model(xb, yb, pad_id=tok.pad_id)
+        if use_bf16:
+            with torch.autocast("mps", dtype=torch.bfloat16):
+                _, loss = model(xb, yb, pad_id=tok.pad_id)
+        else:
+            _, loss = model(xb, yb, pad_id=tok.pad_id)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()

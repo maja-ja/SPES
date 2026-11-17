@@ -213,11 +213,12 @@ def main():
     questioner, ckpt = load_spes_checkpoint(ckpt_path, tok, device)
     solver, _ = load_spes_checkpoint(ckpt_path, tok, device)
 
-    ref_q = copy.deepcopy(questioner).eval()
-    ref_s = copy.deepcopy(solver).eval()
-    for m in (ref_q, ref_s):
-        for p in m.parameters():
-            p.requires_grad_(False)
+    # Share a single frozen reference model (saves ~33% GPU/RAM over dual copies)
+    ref_base = copy.deepcopy(questioner).eval()
+    for p in ref_base.parameters():
+        p.requires_grad_(False)
+    ref_q = ref_base
+    ref_s = ref_base
 
     opt_q = torch.optim.AdamW(questioner.parameters(), lr=args.lr, weight_decay=0.01)
     opt_s = torch.optim.AdamW(solver.parameters(), lr=args.lr, weight_decay=0.01)
