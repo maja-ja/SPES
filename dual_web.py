@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import torch
 
-from code_arena import run_live_duel
+from code_arena import run_live_duel, run_symbiosis_cycle
 from code_lm import (
     SpesCodeGPT,
     build_masks,
@@ -39,6 +39,7 @@ from dual_runtime import (
     verify_dual_ast,
 )
 from probe import SandboxedShellTerminal
+from resource_guard import DEFAULT_BUDGET, get_macos_memory_mb
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -162,6 +163,16 @@ HTML_PAGE = r"""<!doctype html>
       </div>
       <div id="vm-log" class="log">點擊執行：在 CH=1 (Inquiry) 攔截非法 RAM 寫入與未驗證切換，MMIO_DUAL_ASSERT=1 後才允許寫入 0xCAFE...</div>
     </div>
+
+    <!-- Panel 5: Symbiosis & Living Stdlib & Resource Guard -->
+    <div class="panel" style="grid-column: 1 / -1">
+      <h2>5. SPES 位元共生 × Living Stdlib 自演化工具庫 × 資源護城河 <span id="b-mem" style="font-size:11px;color:var(--green)">headroom: -- MB</span></h2>
+      <div class="row">
+        <button onclick="runSymbiosis()">執行共生演化（SPES 熵 → 雙腦純碼對打 → 長出 Living Stdlib）</button>
+        <button class="sec" onclick="unloadWeights()">立即卸載模型權重釋放 RAM</button>
+      </div>
+      <div id="sym-log" class="log">點擊「執行共生演化」：讀取 :8765 培養皿 / spes.bin 位元熵，驅動 Questioner ↔ Solver 純碼交鋒並合成經雙斷言＋跨函式組合驗證的 living_stdlib.py...</div>
+    </div>
   </div>
 </div>
 
@@ -277,6 +288,41 @@ async function runVm() {
   const d = await r.json();
   log.innerHTML = `<span class="${d.rc===0?'ch-ok':'ch-err'}">[./vm dual_vm_demo.bin rc=${d.rc}]</span>\n${esc(d.output)}`;
 }
+
+async function runSymbiosis() {
+  const log = document.getElementById('sym-log');
+  log.innerHTML = '正在擷取 SPES 熵並進行雙腦純碼共生對戰（長出 Living Stdlib）...';
+  const r = await fetch('/api/evolve_stdlib', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+  const d = await r.json();
+  if (d.error) { log.innerHTML = `<span class="ch-err">${esc(d.error)}</span>`; return; }
+  const s = d.stdlib;
+  let html = `<span class="ch-env">[SPES ENTROPY] source=${esc(d.entropy.source)} | shannon_bits=${d.entropy.shannon_bits} | ticks=${d.entropy.ticks}</span>\n`;
+  html += `<span class="${s.ok?'ch-ok':'ch-err'}">[LIVING STDLIB ok=${s.ok}] functions=${esc(s.functions.join(', '))} | compositional_checks=${s.compositional_checks}</span>\n\n`;
+  html += `<span class="ch-code">${esc(s.source)}</span>`;
+  log.innerHTML = html;
+  refreshStatus();
+}
+
+async function unloadWeights() {
+  await fetch('/api/unload', { method: 'POST' });
+  refreshStatus();
+}
+
+const origRefresh = refreshStatus;
+refreshStatus = async function() {
+  const r = await fetch('/api/status');
+  const d = await r.json();
+  const bm = document.getElementById('b-model');
+  bm.textContent = d.model_ready ? `Model: ${(d.params/1e6).toFixed(2)}M (${d.best_solve_pct}%, ${d.device}, loaded=${d.weights_loaded})` : 'Model: missing';
+  bm.className = 'badge ' + (d.model_ready ? 'ok' : '');
+  const ba = document.getElementById('b-arena');
+  ba.textContent = d.arena_ready ? 'Arena Ckpt Ready' : 'Arena: using Dual Ckpt';
+  ba.className = 'badge ' + (d.arena_ready ? 'ok' : '');
+  const bmem = document.getElementById('b-mem');
+  if (bmem && d.mem) {
+    bmem.textContent = `headroom=${d.mem.reclaimable_mb}MB | max_params=${(d.budget.max_params/1e6).toFixed(1)}M | max_batch=${d.budget.max_batch_size}`;
+  }
+};
 
 refreshStatus();
 </script>
@@ -411,6 +457,8 @@ def make_handler(state: StudioState):
                         "arena_ready": arena_ok,
                         "weights_loaded": (state.model is not None or state.questioner is not None),
                         "device": state.device.type,
+                        "mem": get_macos_memory_mb(),
+                        "budget": DEFAULT_BUDGET,
                         **state.model_meta,
                     })
             else:
@@ -467,6 +515,16 @@ def make_handler(state: StudioState):
                         duel["s_res"] = {k: v for k, v in duel["s_res"].items() if k not in ("seq",)}
                     duel.pop("q_seq", None)
                     return self._json(duel)
+
+            if self.path == "/api/evolve_stdlib":
+                with state.lock:
+                    if not state.ensure_arena_models():
+                        return self._json({"error": "Model checkpoint not ready yet"})
+                    q_mod = state.questioner or state.model
+                    s_mod = state.solver or state.model
+                    with torch.inference_mode():
+                        res = run_symbiosis_cycle(q_mod, s_mod, state.tok, state.device, state.masks["code"], data_dir=state.data_dir)
+                    return self._json(res)
 
             if self.path == "/api/vm_demo":
                 vm_bin = os.path.join(ROOT_DIR, "vm")

@@ -26,6 +26,7 @@ import torch.nn.functional as F
 from code_tokenizer import CodeOnlyTokenizer
 from dual_runtime import run_py_verified, run_readonly_env_probe
 from probe import SandboxedShellTerminal
+from resource_guard import check_promotion_gate, enforce_train_budget, mps_job_lock
 
 
 class CausalSelfAttention(nn.Module):
@@ -650,84 +651,94 @@ def main():
 
     model = SpesCodeGPT(vocab_size=tok.vocab_size, block_size=block_size, n_layer=args.n_layer, n_head=args.n_head, n_embd=args.n_embd).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"Initialized Scaled Dual-Channel SpesCodeGPT from 0: params={n_params:,} ({args.n_layer}L/{args.n_embd}D), vocab={tok.vocab_size}, device={device}, episodes={len(in_data)}", flush=True)
+    mem_stat = enforce_train_budget(n_params, args.batch_size, seq_buckets=2)
+    print(f"Initialized Scaled Dual-Channel SpesCodeGPT from 0: params={n_params:,} ({args.n_layer}L/{args.n_embd}D), vocab={tok.vocab_size}, device={device}, episodes={len(in_data)}, mem_headroom={mem_stat['reclaimable_mb']}MB", flush=True)
 
-    eval0 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
-    print(f"[STAGE 0 RANDOM]   route={eval0['route_pct']}% | code_only={eval0['code_only_pct']}% | exec={eval0['exec_pct']}% | clarify={eval0['clarify_pct']}% | resume={eval0['resume_pct']}% | env={eval0['env_pct']}% | solved={eval0['solve_pct']}% ({eval0['exact_solved']}/{eval0['evaluated']})", flush=True)
+    with mps_job_lock(args.data_dir):
+        eval0 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
+        print(f"[STAGE 0 RANDOM]   route={eval0['route_pct']}% | code_only={eval0['code_only_pct']}% | exec={eval0['exec_pct']}% | clarify={eval0['clarify_pct']}% | resume={eval0['resume_pct']}% | env={eval0['env_pct']}% | solved={eval0['solve_pct']}% ({eval0['exact_solved']}/{eval0['evaluated']})", flush=True)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.04)
-    warmup = min(80, max(1, args.steps // 20))
-    scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer,
-        lr_lambda=lambda s: (s + 1) / warmup if s < warmup else 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (s - warmup) / max(1, args.steps - warmup))),
-    )
-    t0 = time.monotonic()
-    lengths = (in_data != tok.pad_id).sum(dim=1)
-    short_idx = torch.nonzero(lengths <= 128, as_tuple=False).squeeze(1)
-    long_idx = torch.nonzero(lengths > 128, as_tuple=False).squeeze(1)
-    use_bf16 = (device.type == "mps")
-    for step in range(1, args.steps + 1):
-        model.train()
-        if len(short_idx) >= args.batch_size and (step % 2 == 1 or len(long_idx) < args.batch_size):
-            pool, seq_len = short_idx, 128
-        else:
-            pool, seq_len = (long_idx if len(long_idx) >= args.batch_size else torch.arange(in_data.size(0))), block_size
-        ix = pool[torch.randint(0, len(pool), (args.batch_size,))]
-        xb = in_data[ix, :seq_len].to(device)
-        yb = tgt_data[ix, :seq_len].to(device)
-        optimizer.zero_grad()
-        if use_bf16:
-            with torch.autocast("mps", dtype=torch.bfloat16):
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.04)
+        warmup = min(80, max(1, args.steps // 20))
+        scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer,
+            lr_lambda=lambda s: (s + 1) / warmup if s < warmup else 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (s - warmup) / max(1, args.steps - warmup))),
+        )
+        t0 = time.monotonic()
+        lengths = (in_data != tok.pad_id).sum(dim=1)
+        short_idx = torch.nonzero(lengths <= 128, as_tuple=False).squeeze(1)
+        long_idx = torch.nonzero(lengths > 128, as_tuple=False).squeeze(1)
+        use_bf16 = (device.type == "mps")
+        for step in range(1, args.steps + 1):
+            model.train()
+            if len(short_idx) >= args.batch_size and (step % 2 == 1 or len(long_idx) < args.batch_size):
+                pool, seq_len = short_idx, 128
+            else:
+                pool, seq_len = (long_idx if len(long_idx) >= args.batch_size else torch.arange(in_data.size(0))), block_size
+            ix = pool[torch.randint(0, len(pool), (args.batch_size,))]
+            xb = in_data[ix, :seq_len].to(device)
+            yb = tgt_data[ix, :seq_len].to(device)
+            optimizer.zero_grad()
+            if use_bf16:
+                with torch.autocast("mps", dtype=torch.bfloat16):
+                    _, loss = model(xb, yb, pad_id=tok.pad_id)
+            else:
                 _, loss = model(xb, yb, pad_id=tok.pad_id)
-        else:
-            _, loss = model(xb, yb, pad_id=tok.pad_id)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
-        scheduler.step()
-        if device.type == "mps" and step % 400 == 0:
-            torch.mps.empty_cache()
-        if step in (1, 200, 400, 600, 800, 1000, 1200, 1400, args.steps):
-            print(f"  pretrain step {step:4d}/{args.steps} | loss={loss.item():.4f} | {time.monotonic() - t0:.1f}s", flush=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            scheduler.step()
+            if device.type == "mps" and step % 400 == 0:
+                torch.mps.empty_cache()
+            if step in (1, 200, 400, 600, 800, 1000, 1200, 1400, args.steps):
+                print(f"  pretrain step {step:4d}/{args.steps} | loss={loss.item():.4f} | {time.monotonic() - t0:.1f}s", flush=True)
 
-    eval1 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
-    print(f"[STAGE 1 PRETRAIN] route={eval1['route_pct']}% | code_only={eval1['code_only_pct']}% | exec={eval1['exec_pct']}% | clarify={eval1['clarify_pct']}% | resume={eval1['resume_pct']}% | env={eval1['env_pct']}% | solved={eval1['solve_pct']}% ({eval1['exact_solved']}/{eval1['evaluated']})", flush=True)
+        eval1 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
+        print(f"[STAGE 1 PRETRAIN] route={eval1['route_pct']}% | code_only={eval1['code_only_pct']}% | exec={eval1['exec_pct']}% | clarify={eval1['clarify_pct']}% | resume={eval1['resume_pct']}% | env={eval1['env_pct']}% | solved={eval1['solve_pct']}% ({eval1['exact_solved']}/{eval1['evaluated']})", flush=True)
 
-    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    best_eval = eval1
-    repair_pairs = []
-    if args.rl_steps > 0:
-        avg_r, repair_pairs = rl_execution_tune(model, tok, device, masks["code"], in_data=in_data, tgt_data=tgt_data, rl_steps=args.rl_steps, group_k=4, lr=3e-5, kl_beta=0.25, seed=args.seed, repair_log_path=repair_log_path)
-        eval2 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
-        print(f"[STAGE 2 EXEC-RL]  avg_reward={avg_r} | route={eval2['route_pct']}% | resume={eval2['resume_pct']}% | env={eval2['env_pct']}% | solved={eval2['solve_pct']}% ({eval2['exact_solved']}/{eval2['evaluated']})", flush=True)
-        if eval2["solve_pct"] >= best_eval["solve_pct"]:
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            best_eval = eval2
-        else:
-            model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        best_eval = eval1
+        repair_pairs = []
+        if args.rl_steps > 0:
+            avg_r, repair_pairs = rl_execution_tune(model, tok, device, masks["code"], in_data=in_data, tgt_data=tgt_data, rl_steps=args.rl_steps, group_k=4, lr=3e-5, kl_beta=0.25, seed=args.seed, repair_log_path=repair_log_path)
+            eval2 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
+            print(f"[STAGE 2 EXEC-RL]  avg_reward={avg_r} | route={eval2['route_pct']}% | resume={eval2['resume_pct']}% | env={eval2['env_pct']}% | solved={eval2['solve_pct']}% ({eval2['exact_solved']}/{eval2['evaluated']})", flush=True)
+            if eval2["solve_pct"] >= best_eval["solve_pct"]:
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                best_eval = eval2
+            else:
+                model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
 
-    if args.dream_steps > 0:
-        d_cnt, d_loss = dream_replay_tune(model, tok, device, in_data, tgt_data, repair_pairs, dream_steps=args.dream_steps, seed=args.seed)
-        eval3 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
-        print(f"[STAGE 3 DREAMING] dream_eps={d_cnt} | loss={d_loss} | route={eval3['route_pct']}% | resume={eval3['resume_pct']}% | env={eval3['env_pct']}% | solved={eval3['solve_pct']}% ({eval3['exact_solved']}/{eval3['evaluated']})", flush=True)
-        if eval3["solve_pct"] >= best_eval["solve_pct"]:
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            best_eval = eval3
-        else:
-            model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
-            print(f"[BEST CHECKPOINT]  kept prior stage ({best_eval['solve_pct']}% >= Stage 3 {eval3['solve_pct']}%)", flush=True)
+        if args.dream_steps > 0:
+            d_cnt, d_loss = dream_replay_tune(model, tok, device, in_data, tgt_data, repair_pairs, dream_steps=args.dream_steps, seed=args.seed)
+            eval3 = evaluate_dual(model, tok, eval_items, device, masks, sh_term, limit=args.eval_limit)
+            print(f"[STAGE 3 DREAMING] dream_eps={d_cnt} | loss={d_loss} | route={eval3['route_pct']}% | resume={eval3['resume_pct']}% | env={eval3['env_pct']}% | solved={eval3['solve_pct']}% ({eval3['exact_solved']}/{eval3['evaluated']})", flush=True)
+            if eval3["solve_pct"] >= best_eval["solve_pct"]:
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                best_eval = eval3
+            else:
+                model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+                print(f"[BEST CHECKPOINT]  kept prior stage ({best_eval['solve_pct']}% >= Stage 3 {eval3['solve_pct']}%)", flush=True)
 
-    torch.save({
-        "model": best_state,
-        "vocab_size": tok.vocab_size,
-        "block_size": block_size,
-        "n_layer": args.n_layer,
-        "n_head": args.n_head,
-        "n_embd": args.n_embd,
-        "params": n_params,
-        "best_solve_pct": best_eval["solve_pct"],
-    }, ckpt_path)
-    print(f"Saved checkpoint -> {ckpt_path}")
+        prior_best = 0.0
+        if os.path.exists(ckpt_path):
+            prior_best = float(torch.load(ckpt_path, map_location="cpu").get("best_solve_pct", 0.0))
+        gate = check_promotion_gate(best_eval, baseline_solve_pct=prior_best)
+        save_target = ckpt_path if (gate["passed"] or not os.path.exists(ckpt_path)) else os.path.join(args.data_dir, "code_lm_candidate.pt")
+        if save_target != ckpt_path:
+            print(f"[PROMOTION GATE]   blocked overwrite of {prior_best}% checkpoint ({gate['checks']}); saved candidate -> {save_target}", flush=True)
+
+        torch.save({
+            "model": best_state,
+            "vocab_size": tok.vocab_size,
+            "block_size": block_size,
+            "n_layer": args.n_layer,
+            "n_head": args.n_head,
+            "n_embd": args.n_embd,
+            "params": n_params,
+            "best_solve_pct": best_eval["solve_pct"],
+        }, save_target)
+        print(f"Saved checkpoint -> {save_target}")
     print("\n=== Unified Held-Out Samples ===")
     for s in best_eval["samples"]:
         print(f"[{s['kind']}] ({s['channel']}) {s['prompt']!r}")
