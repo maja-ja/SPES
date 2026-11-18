@@ -18,10 +18,12 @@ import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 import torch
 
 from code_arena import run_live_duel, run_symbiosis_cycle
+from function_cards import build_knowledge_cards, search_cards
 from code_lm import (
     SpesCodeGPT,
     build_masks,
@@ -91,6 +93,21 @@ HTML_PAGE = r"""<!doctype html>
   .ch-code { color: var(--cyan); font-weight: 700; }
   .ch-ok   { color: var(--green); font-weight: 700; }
   .ch-err  { color: var(--red); font-weight: 700; }
+  .cards-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 10px; max-height: 520px; overflow-y: auto; padding-right: 4px; }
+  .kcard { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px; display: flex; flex-direction: column; gap: 6px; }
+  .kcard:hover { border-color: var(--cyan); }
+  .kcard-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .kcard-name { font-family: ui-monospace, monospace; font-weight: 700; font-size: 14px; color: var(--cyan); }
+  .kcard-loc { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
+  .kcard-sig { font-family: ui-monospace, monospace; font-size: 11.5px; color: #cbd5e1; background: rgba(15,23,42,0.8); padding: 5px 7px; border-radius: 6px; border: 1px solid #1e293b; overflow-x: auto; white-space: nowrap; }
+  .kcard-desc { font-size: 12.5px; color: var(--text); line-height: 1.45; }
+  .kcard-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+  .ktag { font-size: 10.5px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+  .ktag.safe { border-color: var(--green); color: var(--green); background: rgba(52,211,153,0.08); }
+  .ktag.builtin { border-color: var(--amber); color: var(--amber); background: rgba(251,191,36,0.08); }
+  .ktag.cat { border-color: var(--purple); color: var(--purple); }
+  .kcard-meta { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); line-height: 1.4; }
+  .kcard-code { display: none; font-family: ui-monospace, monospace; font-size: 11px; background: #070b12; border: 1px solid var(--border); border-radius: 6px; padding: 7px; white-space: pre-wrap; overflow-x: auto; color: #bae6fd; margin-top: 2px; }
 </style>
 </head>
 <body>
@@ -172,6 +189,32 @@ HTML_PAGE = r"""<!doctype html>
         <button class="sec" onclick="unloadWeights()">立即卸載模型權重釋放 RAM</button>
       </div>
       <div id="sym-log" class="log">點擊「執行共生演化」：讀取 :8765 培養皿 / spes.bin 位元熵，驅動 Questioner ↔ Solver 純碼交鋒並合成經雙斷言＋跨函式組合驗證的 living_stdlib.py...</div>
+    </div>
+
+    <!-- Panel 6: Function Knowledge Cards -->
+    <div class="panel" style="grid-column: 1 / -1">
+      <h2>6. 程式碼函式知識卡 <span id="b-cards" style="font-size:11px;color:var(--muted)">載入中...</span></h2>
+      <div class="row">
+        <button class="sec" onclick="quickCard('print')">print()</button>
+        <button class="sec" onclick="quickCard('len')">len()</button>
+        <button class="sec" onclick="quickCard('verify_dual_ast')">verify_dual_ast()</button>
+        <button class="sec" onclick="quickCard('run_py_verified')">run_py_verified()</button>
+        <button class="sec" onclick="quickCard('synthesize_living_stdlib')">synthesize_living_stdlib()</button>
+        <button class="sec" onclick="quickCard('', 'builtin', true)">SAFE_BUILTINS</button>
+      </div>
+      <div class="row">
+        <input id="card-q" placeholder="搜尋函式名稱、檔案、用途（例如 print, dual, arena...）" onkeydown="if(event.key==='Enter')loadCards()">
+        <select id="card-kind" onchange="loadCards()">
+          <option value="all">全部函式</option>
+          <option value="builtin">內建函式 (Builtins)</option>
+          <option value="codebase">程式碼庫函式</option>
+        </select>
+        <select id="card-file" onchange="loadCards()">
+          <option value="all">全部檔案</option>
+        </select>
+        <button onclick="loadCards()">搜尋知識卡</button>
+      </div>
+      <div id="cards-grid" class="cards-grid"></div>
     </div>
   </div>
 </div>
@@ -324,7 +367,73 @@ refreshStatus = async function() {
   }
 };
 
+let _cardsSafeOnly = false;
+function quickCard(q, kind='all', safeOnly=false) {
+  document.getElementById('card-q').value = q;
+  document.getElementById('card-kind').value = kind;
+  document.getElementById('card-file').value = 'all';
+  _cardsSafeOnly = safeOnly;
+  loadCards();
+}
+function toggleCardCode(idx) {
+  const el = document.getElementById('kcode-' + idx);
+  if (el) el.style.display = (el.style.display === 'block') ? 'none' : 'block';
+}
+async function loadCards() {
+  const q = document.getElementById('card-q').value.trim();
+  const kind = document.getElementById('card-kind').value;
+  const fileSel = document.getElementById('card-file');
+  const fval = fileSel.value;
+  const params = new URLSearchParams({ q, kind, file: fval, safe_only: _cardsSafeOnly ? '1' : '0', limit: '48' });
+  _cardsSafeOnly = false;
+  const r = await fetch('/api/cards?' + params.toString());
+  const d = await r.json();
+  if (fileSel.options.length <= 1 && d.files) {
+    for (const f of d.files) {
+      const opt = document.createElement('option');
+      opt.value = f; opt.textContent = f;
+      fileSel.appendChild(opt);
+    }
+  }
+  const st = d.stats;
+  document.getElementById('b-cards').textContent = `索引 ${st.total} 張（程式碼庫 ${st.codebase_count} + 內建 ${st.builtin_count}）｜符合 ${d.matched_total} 張`;
+  const grid = document.getElementById('cards-grid');
+  if (!d.cards.length) {
+    grid.innerHTML = '<div style="color:var(--muted);font-size:13px">沒有符合條件的函式知識卡。</div>';
+    return;
+  }
+  grid.innerHTML = d.cards.map((c, idx) => {
+    const loc = c.kind === 'codebase' ? `${c.file}:${c.line_start}-${c.line_end}` : `used ${c.usage_count}x in codebase`;
+    const tags = [
+      `<span class="ktag cat">${esc(c.category)}</span>`,
+      c.kind === 'builtin' ? '<span class="ktag builtin">Builtin</span>' : `<span class="ktag">${c.lines_count} lines</span>`,
+      c.safe_builtin ? '<span class="ktag safe">SAFE_BUILTINS</span>' : ''
+    ].join('');
+    let meta = '';
+    if (c.calls && c.calls.length) meta += `<div><b>呼叫：</b>${esc(c.calls.slice(0, 8).join(', '))}</div>`;
+    if (c.called_by && c.called_by.length) {
+      const lbl = c.kind === 'builtin' ? '出現檔案：' : '被呼叫於：';
+      meta += `<div><b>${lbl}</b>${esc(c.called_by.slice(0, 5).join(', '))}</div>`;
+    }
+    if (c.examples && c.examples.length) {
+      meta += `<div><b>範例：</b>${esc(c.examples[0].file)}:${c.examples[0].line} <code>${esc(c.examples[0].code)}</code></div>`;
+    }
+    return `<div class="kcard">
+      <div class="kcard-head">
+        <span class="kcard-name">${esc(c.qualname)}()</span>
+        <span class="kcard-loc">${esc(loc)}</span>
+      </div>
+      <div class="kcard-tags">${tags}</div>
+      <div class="kcard-sig">${esc(c.signature)}</div>
+      <div class="kcard-desc">${esc(c.summary)}</div>
+      <div class="kcard-meta">${meta}</div>
+      ${c.snippet ? `<div><button class="sec" style="padding:3px 8px;font-size:11px" onclick="toggleCardCode(${idx})">檢視程式碼 / 範例</button><pre id="kcode-${idx}" class="kcard-code">${esc(c.snippet)}</pre></div>` : ''}
+    </div>`;
+  }).join('');
+}
+
 refreshStatus();
+loadCards();
 </script>
 </body>
 </html>
@@ -347,6 +456,12 @@ class StudioState:
         self.questioner = None
         self.solver = None
         self.arena_mtime = 0.0
+        self.cards_index = None
+
+    def get_cards_index(self, refresh=False):
+        if self.cards_index is None or refresh:
+            self.cards_index = build_knowledge_cards(ROOT_DIR)
+        return self.cards_index
 
     def _build_from_sd(self, sd):
         bs = sd["pos_emb.weight"].shape[0]
@@ -442,14 +557,15 @@ def make_handler(state: StudioState):
             return json.loads(self.rfile.read(ln).decode("utf-8")) if ln > 0 else {}
 
         def do_GET(self):
-            if self.path == "/":
+            parsed = urlparse(self.path)
+            if parsed.path == "/":
                 raw = HTML_PAGE.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
-            elif self.path == "/api/status":
+            elif parsed.path == "/api/status":
                 with state.lock:
                     dual_ok, arena_ok = state._read_status_meta()
                     self._json({
@@ -461,6 +577,20 @@ def make_handler(state: StudioState):
                         "budget": DEFAULT_BUDGET,
                         **state.model_meta,
                     })
+            elif parsed.path == "/api/cards":
+                qs = parse_qs(parsed.query)
+                q = qs.get("q", [""])[0]
+                kind = qs.get("kind", ["all"])[0]
+                file_filter = qs.get("file", ["all"])[0]
+                safe_only = qs.get("safe_only", ["0"])[0] == "1"
+                refresh = qs.get("refresh", ["0"])[0] == "1"
+                try:
+                    limit = max(1, min(200, int(qs.get("limit", ["48"])[0])))
+                except ValueError:
+                    limit = 48
+                with state.lock:
+                    idx = state.get_cards_index(refresh=refresh)
+                self._json(search_cards(idx, query=q, kind=kind, file_filter=file_filter, safe_only=safe_only, limit=limit))
             else:
                 self._json({"error": "Not found"}, 404)
 
