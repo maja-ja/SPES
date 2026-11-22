@@ -96,10 +96,30 @@ CODE_TOKENS = [
     " -> ",
 ]
 
+LEAN_TOKENS = [
+    "# LEAN:\n",
+    "theorem ",
+    "lemma ",
+    "example ",
+    "by\n",
+    "Nat",
+    "Bool",
+    "Prop",
+    "rfl",
+    "simp",
+    "omega",
+    "decide",
+    "#eval ",
+    "#check ",
+    ":= ",
+]
+
 
 class CodeOnlyTokenizer:
-    def __init__(self):
-        self.id_to_tok = list(SPECIAL_TOKENS) + list(INPUT_ONLY_MARKERS) + list(CODE_TOKENS)
+    def __init__(self, include_lean=False):
+        self.include_lean = include_lean
+        extra = list(LEAN_TOKENS) if include_lean else []
+        self.id_to_tok = list(SPECIAL_TOKENS) + list(INPUT_ONLY_MARKERS) + list(CODE_TOKENS) + extra
         existing = set(self.id_to_tok)
         for code_pt in [9, 10] + list(range(32, 127)):
             ch = chr(code_pt)
@@ -125,8 +145,9 @@ class CodeOnlyTokenizer:
         self.assert_hdr_id = self.tok_to_id["# ASSERT:\n"]
         self.say_hdr_id = self.tok_to_id["# SAY: "]
         self.fix_hdr_id = self.tok_to_id["# FIX:\n"]
+        self.lean_hdr_id = self.tok_to_id["# LEAN:\n"] if include_lean else None
 
-        self._multi = sorted(INPUT_ONLY_MARKERS + CODE_TOKENS, key=len, reverse=True)
+        self._multi = sorted(INPUT_ONLY_MARKERS + CODE_TOKENS + extra, key=len, reverse=True)
 
         n_vocab = len(self.id_to_tok)
         input_marker_ids = [self.tok_to_id[m] for m in INPUT_ONLY_MARKERS]
@@ -143,12 +164,15 @@ class CodeOnlyTokenizer:
             self.pad_id, self.bos_id, self.code_hdr_id, self.cmd_hdr_id,
             self.qhuman_hdr_id, self.qenv_hdr_id, self.qself_hdr_id,
             self.assert_hdr_id, self.say_hdr_id, self.fix_hdr_id,
-        ] + input_marker_ids:
+        ] + ([self.lean_hdr_id] if self.lean_hdr_id is not None else []) + input_marker_ids:
             self.lang_allowed[idx] = False
 
         # 3. 1-token channel router mask right after # ASK: / # ANS: / # ENV:
         self.router_allowed = [False] * n_vocab
-        for idx in (self.code_hdr_id, self.cmd_hdr_id, self.qhuman_hdr_id, self.qenv_hdr_id, self.assert_hdr_id):
+        router_ids = [self.code_hdr_id, self.cmd_hdr_id, self.qhuman_hdr_id, self.qenv_hdr_id, self.assert_hdr_id]
+        if self.lean_hdr_id is not None:
+            router_ids.append(self.lean_hdr_id)
+        for idx in router_ids:
             self.router_allowed[idx] = True
 
     @property

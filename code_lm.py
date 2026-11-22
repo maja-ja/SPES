@@ -547,6 +547,9 @@ def rl_execution_tune(model, tok, device, code_mask, in_data=None, tgt_data=None
         with open(repair_log_path, "w", encoding="utf-8") as f:
             for p in repair_pairs:
                 f.write(json.dumps(p, ensure_ascii=False) + "\n")
+    del ref_model, optimizer
+    if device.type == "mps":
+        torch.mps.empty_cache()
     return round(sum(avg_rewards) / max(1, len(avg_rewards)), 3), repair_pairs
 
 
@@ -593,6 +596,9 @@ def dream_replay_tune(model, tok, device, in_data, tgt_data, repair_pairs, dream
 def main():
     parser = argparse.ArgumentParser(description="Dual-Channel + Chain-of-Code + Resumable SPES LLM")
     parser.add_argument("--data-dir", default="/tmp/spes_code_lm")
+    parser.add_argument("--profile", default="standard", choices=["standard", "lean"], help="lean uses ~1.8M params & lower memory")
+    parser.add_argument("--include-lean", action="store_true", help="Enable Lean 4 (# LEAN:) tokens in tokenizer")
+    parser.add_argument("--extra-episodes", default="", help="Optional path to explorer episodes.txt to merge into training")
     parser.add_argument("--steps", type=int, default=1600)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=8e-4)
@@ -607,9 +613,25 @@ def main():
     parser.add_argument("--answers", default="", help="Comma-separated answers to resume # Q_HUMAN: suspension")
     args = parser.parse_args()
 
+    if args.profile == "lean":
+        if args.n_layer == 6:
+            args.n_layer = 4
+        if args.n_embd == 320:
+            args.n_embd = 192
+        if args.batch_size == 64:
+            args.batch_size = 32
+        if args.steps == 1600:
+            args.steps = 800
+        if args.rl_steps == 50:
+            args.rl_steps = 0
+        if args.dream_steps == 120:
+            args.dream_steps = 40
+        if args.eval_limit == 60:
+            args.eval_limit = 30
+
     torch.manual_seed(args.seed)
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-    tok = CodeOnlyTokenizer()
+    tok = CodeOnlyTokenizer(include_lean=args.include_lean)
     masks = build_masks(tok, device)
     ckpt_path = os.path.join(args.data_dir, "code_lm_dual.pt")
     repair_log_path = os.path.join(args.data_dir, "repair_buffer.jsonl")
@@ -647,6 +669,12 @@ def main():
     eval_path = os.path.join(args.data_dir, "eval_dual.json")
     block_size = 200
     in_data, tgt_data = load_episodes(corpus_path, tok, block_size=block_size)
+    if args.extra_episodes and os.path.exists(args.extra_episodes):
+        ex_in, ex_tgt = load_episodes(args.extra_episodes, tok, block_size=block_size)
+        if len(ex_in) > 0:
+            in_data = torch.cat([in_data, ex_in], dim=0)
+            tgt_data = torch.cat([tgt_data, ex_tgt], dim=0)
+            print(f"Merged {len(ex_in)} explored episodes from {args.extra_episodes}", flush=True)
     eval_items = json.load(open(eval_path, "r", encoding="utf-8"))
 
     model = SpesCodeGPT(vocab_size=tok.vocab_size, block_size=block_size, n_layer=args.n_layer, n_head=args.n_head, n_embd=args.n_embd).to(device)

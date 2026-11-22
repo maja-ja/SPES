@@ -15,31 +15,25 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-import torch
-
-from code_arena import run_live_duel, run_symbiosis_cycle
 from function_cards import build_knowledge_cards, search_cards
-from code_lm import (
-    SpesCodeGPT,
-    build_masks,
-    load_spes_checkpoint,
-    run_dual_turn,
-    run_multiturn_session,
-)
 from code_tokenizer import CodeOnlyTokenizer
 from dual_runtime import (
     DualProgramContext,
     DualStaticError,
     DualSuspended,
     SAFE_BUILTINS,
+    get_lean_status,
     run_resumable_program,
+    verify_code_by_lang,
     verify_dual_ast,
 )
+from explorer import DEFAULT_OUT_DIR as EXPLORE_DEFAULT_DIR, run_exploration_cycle
 from probe import SandboxedShellTerminal
 from resource_guard import DEFAULT_BUDGET, get_macos_memory_mb
 
@@ -115,6 +109,8 @@ HTML_PAGE = r"""<!doctype html>
   <header>
     <h1>SPES Dual-Channel Code-Mind Studio</h1>
     <div class="badges">
+      <span id="b-mode" class="badge ok">Mode: loading...</span>
+      <span id="b-lean" class="badge">Lean 4: checking...</span>
       <span id="b-model" class="badge">Model: loading...</span>
       <span id="b-arena" class="badge">Arena: loading...</span>
       <span id="b-vm" class="badge ok">SPES-32 VM Ready</span>
@@ -142,17 +138,22 @@ HTML_PAGE = r"""<!doctype html>
       <div id="chat-log" class="log">等待輸入...</div>
     </div>
 
-    <!-- Panel 2: AST Static Dual-Channel Code Verifier -->
+    <!-- Panel 2: Multi-Language Static & Sandbox Verifier (Python Dual-AST / Lean 4 / SPES-32) -->
     <div class="panel">
-      <h2>2. AST 靜態雙通道編譯沙盒 <span style="font-size:11px;color:var(--muted)">verify_dual_ast()</span></h2>
+      <h2>2. 多語言靜態與編譯沙盒 <span style="font-size:11px;color:var(--muted)">Python AST / Lean 4 / SPES-32</span></h2>
       <div class="row">
-        <button class="sec" onclick="loadAstPreset('valid')">合法：Inquiry 先問後鎖定執行</button>
-        <button class="sec" onclick="loadAstPreset('bad')">違法：提問區偷寫狀態</button>
-        <input id="ast-ans" style="max-width:110px" value="5" placeholder="答案 n">
-        <button onclick="runAst()">編譯驗證並執行</button>
+        <select id="verify-lang" onchange="loadLangPreset()" style="max-width:165px">
+          <option value="python_ast">Python Dual-AST</option>
+          <option value="lean">Lean 4 (單次驗證)</option>
+          <option value="spes32">SPES-32 組合語言</option>
+        </select>
+        <button class="sec" onclick="loadAstPreset('valid')">合法範例</button>
+        <button class="sec" onclick="loadAstPreset('bad')">違法/錯誤範例</button>
+        <input id="ast-ans" style="max-width:95px" value="5" placeholder="答案 n">
+        <button onclick="runAst()">驗證並執行</button>
       </div>
       <textarea id="ast-code"></textarea>
-      <div id="ast-log" class="log">點擊「編譯驗證並執行」查看 AST 靜態檢查與 Execution Trace...</div>
+      <div id="ast-log" class="log">點擊「驗證並執行」查看 AST 靜態檢查、Lean 4 定理證明或 SPES-32 VM 結果...</div>
     </div>
 
     <!-- Panel 3: M301 Pure-Code Arena -->
@@ -181,9 +182,29 @@ HTML_PAGE = r"""<!doctype html>
       <div id="vm-log" class="log">點擊執行：在 CH=1 (Inquiry) 攔截非法 RAM 寫入與未驗證切換，MMIO_DUAL_ASSERT=1 後才允許寫入 0xCAFE...</div>
     </div>
 
-    <!-- Panel 5: Symbiosis & Living Stdlib & Resource Guard -->
+    <!-- Panel 5: Zero-PyTorch Autonomous Explorer & Recorder -->
     <div class="panel" style="grid-column: 1 / -1">
-      <h2>5. SPES 位元共生 × Living Stdlib 自演化工具庫 × 資源護城河 <span id="b-mem" style="font-size:11px;color:var(--green)">headroom: -- MB</span></h2>
+      <h2>5. 零 PyTorch 多語自主探索 × 資產記錄引擎 <span id="b-explore" style="font-size:11px;color:var(--green)">不載入神經網路，低耗累積程式庫與 SFT/DPO 語料</span></h2>
+      <div class="row">
+        <select id="exp-lang" style="max-width:190px">
+          <option value="all">全部語言 (Python + Lean 4 + SPES-32)</option>
+          <option value="python">Python 沙盒</option>
+          <option value="lean">Lean 4 核心定理</option>
+          <option value="spes32">SPES-32 組合語言</option>
+        </select>
+        <select id="exp-steps" style="max-width:130px">
+          <option value="6">探索 6 步</option>
+          <option value="12" selected>探索 12 步</option>
+          <option value="24">探索 24 步</option>
+        </select>
+        <button onclick="runExplore()">執行自主探索並存檔</button>
+      </div>
+      <div id="exp-log" class="log">點擊「執行自主探索並存檔」：在指定語言中自動試跑、攔截錯誤並修復，將通過驗證的函式/定理寫入 explorations/ 供後續直接使用與訓練...</div>
+    </div>
+
+    <!-- Panel 6: Symbiosis & Living Stdlib & Resource Guard -->
+    <div class="panel" style="grid-column: 1 / -1">
+      <h2>6. SPES 位元共生 × Living Stdlib 自演化工具庫 × 資源護城河 <span id="b-mem" style="font-size:11px;color:var(--green)">headroom: -- MB</span></h2>
       <div class="row">
         <button onclick="runSymbiosis()">執行共生演化（SPES 熵 → 雙腦純碼對打 → 長出 Living Stdlib）</button>
         <button class="sec" onclick="unloadWeights()">立即卸載模型權重釋放 RAM</button>
@@ -237,9 +258,41 @@ const AST_BAD = `def program(ctx):
         return 1
     return ctx.commit_locked(_execute)`;
 
+const LEAN_VALID = `theorem add_zero_right (n : Nat) : n + 0 = n := by
+  simp
+
+def sqSum : Nat -> Nat
+  | 0 => 0
+  | n + 1 => sqSum n + (n + 1) * (n + 1)
+
+#eval sqSum 4`;
+
+const LEAN_BAD = `theorem bad_claim (n : Nat) : n + 1 = n := by
+  rfl`;
+
+const SPES_VALID = `.org 0x1000
+LDI R10, 0xF000
+LDI R1, 79
+ST [R10], R1
+LDI R1, 75
+ST [R10], R1
+HLT`;
+
+const SPES_BAD = `.org 0x1000
+BAD_OPCODE R1, 1`;
+
 document.getElementById('ast-code').value = AST_VALID;
+function loadLangPreset() {
+  loadAstPreset('valid');
+}
 function loadAstPreset(kind) {
-  document.getElementById('ast-code').value = kind === 'valid' ? AST_VALID : AST_BAD;
+  const lang = document.getElementById('verify-lang').value;
+  const presets = {
+    python_ast: { valid: AST_VALID, bad: AST_BAD },
+    lean: { valid: LEAN_VALID, bad: LEAN_BAD },
+    spes32: { valid: SPES_VALID, bad: SPES_BAD },
+  };
+  document.getElementById('ast-code').value = (presets[lang] || presets.python_ast)[kind];
 }
 function esc(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
@@ -291,16 +344,38 @@ async function sendChat(withAnswer) {
 }
 
 async function runAst() {
+  const lang = document.getElementById('verify-lang').value;
   const code = document.getElementById('ast-code').value;
   const answer = document.getElementById('ast-ans').value;
   const log = document.getElementById('ast-log');
-  const r = await fetch('/api/ast_verify', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ code, answer }) });
+  log.innerHTML = '驗證執行中...';
+  const r = await fetch('/api/ast_verify', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ lang, code, answer }) });
   const d = await r.json();
   if (d.ok) {
-    log.innerHTML = `<span class="ch-ok">[AST STATIC CHECK PASSED]</span>\nResult: ${esc(JSON.stringify(d.result))}\nTrace:\n${esc(JSON.stringify(d.trace, null, 2))}`;
+    const hdr = lang === 'python_ast' ? '[AST STATIC CHECK PASSED]' : `[${esc(lang.toUpperCase())} VERIFIED]`;
+    log.innerHTML = `<span class="ch-ok">${hdr}</span>\nResult: ${esc(JSON.stringify(d.result))}${d.trace ? `\nTrace:\n${esc(JSON.stringify(d.trace, null, 2))}` : ''}`;
   } else {
-    log.innerHTML = `<span class="ch-err">[COMPILE REJECTED: ${esc(d.stage)}]</span>\n${esc(d.error)}`;
+    log.innerHTML = `<span class="ch-err">[REJECTED: ${esc(d.stage)}]</span>\n${esc(d.error)}`;
   }
+}
+
+async function runExplore() {
+  const lang = document.getElementById('exp-lang').value;
+  const steps = parseInt(document.getElementById('exp-steps').value, 10) || 12;
+  const log = document.getElementById('exp-log');
+  log.innerHTML = '正在執行零 PyTorch 多語自主探索與驗證...';
+  const r = await fetch('/api/explore', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ lang, steps }) });
+  const d = await r.json();
+  if (d.error) { log.innerHTML = `<span class="ch-err">${esc(d.error)}</span>`; return; }
+  const st = d.stats || {};
+  let html = `<span class="ch-ok">[EXPLORE DONE] attempted=${st.attempted} | passed=${st.passed} | repaired=${st.repaired} | sft_added=${d.sft_added} | dpo_added=${d.dpo_added}</span>\n`;
+  html += `<span class="ch-env">[TOTAL SKILLS] python=${d.total_skills.python} | lean=${d.total_skills.lean} | spes32=${d.total_skills.spes32} | out_dir=${esc(d.out_dir)}</span>\n\n`;
+  for (const ev of (d.trace || [])) {
+    const cls = ev.passed ? 'ch-ok' : 'ch-err';
+    html += `<span class="${cls}">[${String(ev.step).padStart(2,'0')}] ${esc(ev.lang)} ${esc(ev.skill)} pass=${ev.passed} repaired=${ev.repaired} err=${esc(ev.err)}</span>\n`;
+  }
+  log.innerHTML = html;
+  refreshStatus();
 }
 
 async function runDuel() {
@@ -355,6 +430,16 @@ const origRefresh = refreshStatus;
 refreshStatus = async function() {
   const r = await fetch('/api/status');
   const d = await r.json();
+  const bmode = document.getElementById('b-mode');
+  if (bmode) {
+    bmode.textContent = d.lean_mode ? 'Mode: Lean (Zero-PyTorch)' : `Mode: Standard (torch_loaded=${d.torch_loaded})`;
+    bmode.className = 'badge ok';
+  }
+  const blean = document.getElementById('b-lean');
+  if (blean && d.lean4) {
+    blean.textContent = d.lean4.available ? `Lean 4: ${d.lean4.version}` : 'Lean 4: 未安裝 (已就緒介面)';
+    blean.className = 'badge ' + (d.lean4.available ? 'ok' : '');
+  }
   const bm = document.getElementById('b-model');
   bm.textContent = d.model_ready ? `Model: ${(d.params/1e6).toFixed(2)}M (${d.best_solve_pct}%, ${d.device}, loaded=${d.weights_loaded})` : 'Model: missing';
   bm.className = 'badge ' + (d.model_ready ? 'ok' : '');
@@ -441,15 +526,21 @@ loadCards();
 
 
 class StudioState:
-    def __init__(self, data_dir, device_name="cpu", idle_ttl=180):
+    def __init__(self, data_dir, device_name="cpu", idle_ttl=180, lean_mode=False, explore_dir=EXPLORE_DEFAULT_DIR):
         self.data_dir = data_dir
-        self.device = torch.device(device_name if (device_name == "cpu" or torch.backends.mps.is_available()) else "cpu")
+        self.device_name = device_name
         self.idle_ttl = idle_ttl
+        self.lean_mode = lean_mode
+        self.explore_dir = explore_dir
         self.last_used = time.monotonic()
         self.tok = CodeOnlyTokenizer()
-        self.masks = build_masks(self.tok, self.device)
         self.sh_term = SandboxedShellTerminal()
         self.lock = threading.Lock()
+        self._torch = None
+        self._code_lm = None
+        self._code_arena = None
+        self.device = None
+        self.masks = None
         self.model = None
         self.model_mtime = 0.0
         self.model_meta = {}
@@ -458,16 +549,34 @@ class StudioState:
         self.arena_mtime = 0.0
         self.cards_index = None
 
+    def _ensure_torch(self):
+        if self.lean_mode:
+            raise RuntimeError("Studio 處於 --lean 零 PyTorch 模式；若要啟用神經網路推論請移除 --lean 參數重啟。")
+        if self._torch is None:
+            import torch as _torch
+            import code_arena as _code_arena
+            import code_lm as _code_lm
+
+            self._torch = _torch
+            self._code_lm = _code_lm
+            self._code_arena = _code_arena
+            self.device = _torch.device(
+                self.device_name if (self.device_name == "cpu" or _torch.backends.mps.is_available()) else "cpu"
+            )
+            self.masks = _code_lm.build_masks(self.tok, self.device)
+        return self._torch
+
     def get_cards_index(self, refresh=False):
         if self.cards_index is None or refresh:
             self.cards_index = build_knowledge_cards(ROOT_DIR)
         return self.cards_index
 
     def _build_from_sd(self, sd):
+        torch = self._ensure_torch()
         bs = sd["pos_emb.weight"].shape[0]
         ne = sd["tok_emb.weight"].shape[1]
         nl = sum(1 for k in sd if k.endswith(".ln1.weight"))
-        m = SpesCodeGPT(self.tok.vocab_size, block_size=bs, n_layer=nl, n_head=8, n_embd=ne).to(self.device)
+        m = self._code_lm.SpesCodeGPT(self.tok.vocab_size, block_size=bs, n_layer=nl, n_head=8, n_embd=ne).to(self.device)
         m.load_state_dict(sd)
         m.eval()
         return m
@@ -479,8 +588,8 @@ class StudioState:
         self.solver = None
         if changed:
             gc.collect()
-            if self.device.type == "mps":
-                torch.mps.empty_cache()
+            if self._torch is not None and self.device is not None and self.device.type == "mps":
+                self._torch.mps.empty_cache()
         return changed
 
     def _read_status_meta(self):
@@ -488,10 +597,10 @@ class StudioState:
         arena_path = os.path.join(self.data_dir, "code_lm_arena.pt")
         dual_exists = os.path.exists(dual_path)
         arena_exists = os.path.exists(arena_path)
-        if dual_exists:
+        if dual_exists and self._torch is not None:
             mt = os.path.getmtime(dual_path)
             if not self.model_meta or mt > self.model_mtime:
-                ckpt = torch.load(dual_path, map_location="cpu")
+                ckpt = self._torch.load(dual_path, map_location="cpu")
                 self.model_meta = {
                     "params": ckpt.get("params", 0),
                     "best_solve_pct": ckpt.get("best_solve_pct", 0.0),
@@ -502,6 +611,7 @@ class StudioState:
         return dual_exists, arena_exists
 
     def ensure_chat_model(self):
+        torch = self._ensure_torch()
         self.last_used = time.monotonic()
         dual_path = os.path.join(self.data_dir, "code_lm_dual.pt")
         if not os.path.exists(dual_path):
@@ -523,6 +633,7 @@ class StudioState:
         return True
 
     def ensure_arena_models(self):
+        torch = self._ensure_torch()
         self.last_used = time.monotonic()
         arena_path = os.path.join(self.data_dir, "code_lm_arena.pt")
         if not os.path.exists(arena_path):
@@ -572,7 +683,10 @@ def make_handler(state: StudioState):
                         "model_ready": dual_ok,
                         "arena_ready": arena_ok,
                         "weights_loaded": (state.model is not None or state.questioner is not None),
-                        "device": state.device.type,
+                        "lean_mode": state.lean_mode,
+                        "torch_loaded": (state._torch is not None or "torch" in sys.modules),
+                        "lean4": get_lean_status(),
+                        "device": state.device.type if state.device is not None else state.device_name,
                         "mem": get_macos_memory_mb(),
                         "budget": DEFAULT_BUDGET,
                         **state.model_meta,
@@ -605,17 +719,27 @@ def make_handler(state: StudioState):
                 ask = req.get("ask", "").strip()
                 answers = req.get("answers", [])
                 with state.lock:
+                    try:
+                        torch = state._ensure_torch()
+                    except RuntimeError as e:
+                        return self._json({"error": str(e)})
                     if not state.ensure_chat_model():
                         return self._json({"error": "Checkpoint code_lm_dual.pt not ready yet"})
                     with torch.inference_mode():
-                        sess = run_multiturn_session(state.model, state.tok, ask, answers, state.device, state.masks, state.sh_term, temperature=0.0)
+                        sess = state._code_lm.run_multiturn_session(state.model, state.tok, ask, answers, state.device, state.masks, state.sh_term, temperature=0.0)
                     turns = [{k: v for k, v in t.items() if k != "trace"} for t in sess["turns"]]
                     return self._json({"status": sess["status"], "turns": turns})
 
             if self.path == "/api/ast_verify":
                 req = self._read_json()
+                lang = req.get("lang", "python_ast")
                 code = req.get("code", "")
                 ans = req.get("answer", "5")
+                if lang in ("lean", "lean4", "spes32", "python", "shell"):
+                    out, rc, err, meta = verify_code_by_lang(lang, code)
+                    if rc == 0:
+                        return self._json({"ok": True, "lang": lang, "result": out, "meta": meta})
+                    return self._json({"ok": False, "lang": lang, "stage": err or f"EXIT_{rc}", "error": out or err or "Verification failed"})
                 ns = {}
                 try:
                     verify_dual_ast(None, source=code)
@@ -631,16 +755,30 @@ def make_handler(state: StudioState):
                 except Exception as e:
                     return self._json({"ok": False, "stage": type(e).__name__, "error": str(e)})
 
+            if self.path == "/api/explore":
+                req = self._read_json()
+                lang = req.get("lang", "all")
+                steps = max(1, min(48, int(req.get("steps", 12))))
+                langs = ("python", "lean", "spes32") if lang == "all" else (lang,)
+                with state.lock:
+                    res = run_exploration_cycle(langs=langs, steps=steps, out_dir=state.explore_dir)
+                    state.cards_index = None
+                return self._json(res)
+
             if self.path == "/api/duel":
                 req = self._read_json()
                 q_prompt = req.get("q_prompt", "# Q_SELF:\n")
                 with state.lock:
+                    try:
+                        torch = state._ensure_torch()
+                    except RuntimeError as e:
+                        return self._json({"error": str(e)})
                     if not state.ensure_arena_models():
                         return self._json({"error": "Model checkpoint not ready yet"})
                     q_mod = state.questioner or state.model
                     s_mod = state.solver or state.model
                     with torch.inference_mode():
-                        duel = run_live_duel(q_mod, s_mod, state.tok, state.device, state.masks["code"], q_prompt=q_prompt)
+                        duel = state._code_arena.run_live_duel(q_mod, s_mod, state.tok, state.device, state.masks["code"], q_prompt=q_prompt)
                     if duel.get("s_res"):
                         duel["s_res"] = {k: v for k, v in duel["s_res"].items() if k not in ("seq",)}
                     duel.pop("q_seq", None)
@@ -648,12 +786,16 @@ def make_handler(state: StudioState):
 
             if self.path == "/api/evolve_stdlib":
                 with state.lock:
+                    try:
+                        torch = state._ensure_torch()
+                    except RuntimeError as e:
+                        return self._json({"error": str(e)})
                     if not state.ensure_arena_models():
                         return self._json({"error": "Model checkpoint not ready yet"})
                     q_mod = state.questioner or state.model
                     s_mod = state.solver or state.model
                     with torch.inference_mode():
-                        res = run_symbiosis_cycle(q_mod, s_mod, state.tok, state.device, state.masks["code"], data_dir=state.data_dir)
+                        res = state._code_arena.run_symbiosis_cycle(q_mod, s_mod, state.tok, state.device, state.masks["code"], data_dir=state.data_dir)
                     return self._json(res)
 
             if self.path == "/api/vm_demo":
@@ -679,16 +821,25 @@ def _idle_watchdog(state: StudioState):
 def main():
     parser = argparse.ArgumentParser(description="SPES Dual-Channel Live Studio Web UI")
     parser.add_argument("--data-dir", default="/tmp/spes_code_lm")
+    parser.add_argument("--explore-dir", default=EXPLORE_DEFAULT_DIR)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8767)
     parser.add_argument("--device", default="cpu", choices=["cpu", "mps"], help="cpu avoids ~1GB Metal GPU heap")
     parser.add_argument("--idle-ttl", type=int, default=180, help="Auto-unload model weights after N idle seconds")
+    parser.add_argument("--lean", action="store_true", help="Zero-PyTorch lean mode (Explorer + AST/Lean4/SPES32 + Cards)")
     args = parser.parse_args()
 
-    state = StudioState(args.data_dir, device_name=args.device, idle_ttl=args.idle_ttl)
+    state = StudioState(
+        args.data_dir,
+        device_name=args.device,
+        idle_ttl=args.idle_ttl,
+        lean_mode=args.lean,
+        explore_dir=args.explore_dir,
+    )
     threading.Thread(target=_idle_watchdog, args=(state,), daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
-    print(f"SPES Dual-Channel Studio ({args.device}, idle_ttl={args.idle_ttl}s) running at http://{args.host}:{args.port}", flush=True)
+    mode_lbl = "lean/no-torch" if args.lean else f"lazy-torch/{args.device}"
+    print(f"SPES Dual-Channel Studio ({mode_lbl}, idle_ttl={args.idle_ttl}s) running at http://{args.host}:{args.port}", flush=True)
     srv.serve_forever()
 
 

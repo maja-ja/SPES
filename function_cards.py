@@ -22,6 +22,8 @@ SKIP_DIRS = {".venv", "__pycache__", ".git", "node_modules"}
 FILE_CATEGORIES = {
     "dual_runtime.py": "Dual-Channel Runtime",
     "dual_web.py": "Web Studio",
+    "explorer.py": "Autonomous Explorer",
+    "explorations/living_stdlib.py": "Explored Living Stdlib",
     "code_arena.py": "M301 Arena & Living Stdlib",
     "code_lm.py": "SpesCodeGPT Model",
     "code_corpus.py": "Dual-Channel Corpus",

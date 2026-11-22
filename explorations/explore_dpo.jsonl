@@ -1,0 +1,5 @@
+{"chosen": "def solve(xs):\n    return max(xs) if xs else 0", "lang": "python", "prompt": "# ASK: 寫一個安全取最大值函式 max_safe(xs)，空列表時回傳 0\n# CODE:\n", "rejected": "def solve(xs):\n    return sorted(xs)[-1]"}
+{"chosen": "theorem zero_add_left (n : Nat) : 0 + n = n := by\n  omega", "lang": "lean", "prompt": "# ASK: 用 Lean 4 證明 0 加上任何自然數 n 等於 n\n# LEAN:\n", "rejected": "theorem zero_add_left (n : Nat) : 0 + n = n := by\n  rfl"}
+{"chosen": "def solve(x, lo, hi):\n    return max(lo, min(hi, x))", "lang": "python", "prompt": "# ASK: 將數值 x 限制在區間 [2, 11] 內\n# CODE:\n", "rejected": "def solve(x, lo, hi):\n    return x if x < hi else hi"}
+{"chosen": "def solve(n):\n    return sum(i * i for i in range(1, n + 1)) if n > 0 else 0", "lang": "python", "prompt": "# ASK: 計算 1 到 n 的平方和函式 sq_sum(n)，需支援 n <= 0 回傳 0（測試 n=5）\n# CODE:\n", "rejected": "def solve(n):\n    return sum(i * i for i in range(1, n))"}
+{"chosen": "theorem nat_add_comm (a b : Nat) : a + b = b + a := by\n  omega", "lang": "lean", "prompt": "# ASK: 用 Lean 4 證明自然數加法交換律 a + b = b + a\n# LEAN:\n", "rejected": "theorem nat_add_comm (a b : Nat) : a + b = b + a := by\n  rfl"}

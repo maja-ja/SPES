@@ -1,0 +1,10 @@
+{
+  "spes_dual_lock_ok": {
+    "code": ".org 0x1000\nLDI R10, 0xF000\nLDI R11, 0xF048\nLDI R12, 0xF04C\nLDI R1, 1\nST [R12], R1\nLDI R1, 2\nST [R11], R1\nLDI R2, 0x3000\nLDI R3, 75\nST [R2], R3\nLD R4, [R2]\nST [R10], R4\nHLT\n",
+    "expected": "K"
+  },
+  "uart_char": {
+    "code": ".org 0x1000\nLDI R10, 0xF000\nLDI R1, 67\nST [R10], R1\n",
+    "expected": "C"
+  }
+}

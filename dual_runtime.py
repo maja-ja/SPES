@@ -17,11 +17,17 @@ Applies the Dual-Channel architecture directly to CODE EXECUTION itself:
 import ast
 import inspect
 import io
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import textwrap
 from contextlib import redirect_stdout
 
 from probe import SandboxedShellTerminal
+
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SAFE_BUILTINS = {
     "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
@@ -64,6 +70,125 @@ def run_py_verified(code, extra_env=None, assert_code=""):
         return (out if out else "<NONE>"), 0, None, ns
     except Exception as e:
         return "", 1, type(e).__name__, ns
+
+
+FORBIDDEN_LEAN_TOKENS = (
+    "IO.Process",
+    "IO.FS.write",
+    "IO.FS.remove",
+    "IO.FS.createDir",
+    "System.FilePath",
+)
+
+
+def find_lean_binary():
+    """Locate a core Lean 4 executable without starting a persistent LSP/Lake server."""
+    candidates = [
+        os.environ.get("LEAN_BIN", ""),
+        shutil.which("lean") or "",
+        os.path.expanduser("~/.elan/bin/lean"),
+        "/opt/homebrew/bin/lean",
+        "/usr/local/bin/lean",
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def get_lean_status():
+    """Return Lean 4 availability & version metadata for UI/CLI diagnostics."""
+    lean_bin = find_lean_binary()
+    if not lean_bin:
+        return {"available": False, "bin": None, "version": None}
+    try:
+        proc = subprocess.run([lean_bin, "--version"], capture_output=True, text=True, timeout=3)
+        ver = (proc.stdout or proc.stderr).strip().splitlines()[0] if (proc.stdout or proc.stderr) else "unknown"
+        return {"available": proc.returncode == 0, "bin": lean_bin, "version": ver}
+    except Exception as e:
+        return {"available": False, "bin": lean_bin, "version": str(e)}
+
+
+def run_lean_verified(code, assert_code="", timeout=8, lean_bin=None):
+    """Verify Lean 4 source via single-shot `lean --stdin` (zero Mathlib / zero persistent LSP)."""
+    src = code if not assert_code.strip() else f"{code.rstrip()}\n\n{assert_code.strip()}\n"
+    if not src.strip():
+        return "", 1, "EmptyLeanCode", {"lean_available": True}
+    for bad in FORBIDDEN_LEAN_TOKENS:
+        if bad in src:
+            return "", 1, f"WriteDeniedInLeanSandbox({bad})", {"lean_available": True}
+
+    bin_path = lean_bin or find_lean_binary()
+    if not bin_path:
+        return (
+            "",
+            127,
+            "LeanNotInstalled",
+            {
+                "lean_available": False,
+                "hint": "Install core Lean 4 via elan (without Mathlib) or set LEAN_BIN",
+            },
+        )
+    try:
+        proc = subprocess.run(
+            [bin_path, "--stdin"],
+            input=src,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        combined = "\n".join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x).strip()
+        if proc.returncode == 0:
+            return (combined if combined else "<PROVEN>"), 0, None, {"lean_available": True, "bin": bin_path}
+        first_err = combined.splitlines()[0][:180] if combined else f"LeanExit({proc.returncode})"
+        return combined, proc.returncode, first_err, {"lean_available": True, "bin": bin_path}
+    except subprocess.TimeoutExpired:
+        return "", 124, "LeanTimeout", {"lean_available": True, "bin": bin_path}
+
+
+def run_spes32_verified(code, timeout=5):
+    """Assemble and execute SPES-32 assembly in an isolated temp binary via `./vm`."""
+    vm_bin = os.path.join(ROOT_DIR, "vm")
+    if not (os.path.isfile(vm_bin) and os.access(vm_bin, os.X_OK)):
+        return "", 127, "SpesVmNotBuilt", {"vm_bin": vm_bin}
+    try:
+        import asm as spes_asm
+    except Exception as e:
+        return "", 1, f"AssemblerImportError:{type(e).__name__}", {}
+
+    with tempfile.TemporaryDirectory(prefix="spes32_run_") as tmpdir:
+        src_path = os.path.join(tmpdir, "prog.spes")
+        bin_path = os.path.join(tmpdir, "prog.bin")
+        with open(src_path, "w", encoding="utf-8") as f:
+            f.write(code)
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                spes_asm.assemble(src_path, bin_path)
+        except Exception as e:
+            return "", 1, f"SpesAssembleError:{e}", {}
+        try:
+            proc = subprocess.run([vm_bin, bin_path], capture_output=True, text=True, timeout=timeout)
+            out = (proc.stdout or proc.stderr).strip()
+            err = None if proc.returncode == 0 else f"VmExit({proc.returncode})"
+            return (out if out else "<HALT>"), proc.returncode, err, {"vm_bin": vm_bin}
+        except subprocess.TimeoutExpired:
+            return "", 124, "SpesVmTimeout", {"vm_bin": vm_bin}
+
+
+def verify_code_by_lang(lang, code, assert_code="", timeout=8):
+    """Unified multi-language verifier returning (out, rc, err, meta)."""
+    key = (lang or "python").strip().lower()
+    if key in ("python", "py"):
+        return run_py_verified(code, assert_code=assert_code)
+    if key in ("lean", "lean4"):
+        return run_lean_verified(code, assert_code=assert_code, timeout=timeout)
+    if key in ("spes", "spes32", "asm"):
+        return run_spes32_verified(code, timeout=timeout)
+    if key in ("shell", "sh"):
+        obs, rc, err = run_readonly_env_probe(code)
+        return obs, rc, err, {}
+    return "", 1, f"UnsupportedLanguage:{lang}", {}
 
 
 def run_readonly_env_probe(probe, sh_term=None):
