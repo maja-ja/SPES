@@ -34,7 +34,8 @@ play-music: music.wav
 	afplay music.wav
 
 player: music.wav
-	python3 music_player.py
+	swiftc -swift-version 5 -O -framework AppKit -framework AVFoundation -o "SPES Music.app/Contents/MacOS/SPESMusic" music_player.swift
+	open "SPES Music.app"
 
 run: all
 	./vm spes.bin
