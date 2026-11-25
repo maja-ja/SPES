@@ -33,10 +33,13 @@ music.wav: vm music.bin
 play-music: music.wav
 	afplay music.wav
 
+player: music.wav
+	python3 music_player.py
+
 run: all
 	./vm spes.bin
 
 clean:
 	rm -f vm os.bin spes.bin chem.bin protocell.bin genetics.bin dual_vm_demo.bin music.bin music.wav
 
-.PHONY: all run clean play-music
+.PHONY: all run clean play-music player
