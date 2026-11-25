@@ -33,8 +33,8 @@ music.wav: vm music.bin
 play-music: music.wav
 	afplay music.wav
 
-player: music.wav
-	swiftc -swift-version 5 -O -framework AppKit -framework AVFoundation -o "SPES Music.app/Contents/MacOS/SPESMusic" music_player.swift
+player: music.wav spes_daw.html
+	swiftc -swift-version 5 -O -framework AppKit -framework WebKit -framework AVFoundation -o "SPES Music.app/Contents/MacOS/SPESMusic" music_player.swift
 	open "SPES Music.app"
 
 run: all
