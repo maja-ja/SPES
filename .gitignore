@@ -11,3 +11,6 @@ tone
 __pycache__/
 *.pyc
 *.pt
+
+# Generated audio renders
+*.wav
