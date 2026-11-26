@@ -386,19 +386,24 @@
   </div>
 
   <div class="tempo">
+    <select id="selSong" title="切換內建曲庫 (.spes)" style="max-width:210px;color:var(--cyan);font-weight:700"></select>
+    <div class="seg" title="即時預覽音色模式（VM 編譯會使用 .spes 內建引擎）">
+      <button id="btnInstPiano" title="平台鋼琴 + 空間殘響">🎹 鋼琴</button>
+      <button id="btnInstChip" class="is-on" title="經典 8-bit 晶片音樂">🎮 8-bit</button>
+    </div>
     <span class="lbl">BPM</span>
-    <input id="inputBpm" type="number" min="60" max="240" step="1" value="150" />
+    <input id="inputBpm" type="number" min="50" max="240" step="1" value="150" />
     <span class="lbl">VOL</span>
-    <input id="inputMaster" type="range" min="0" max="100" value="80" style="width:76px" />
+    <input id="inputMaster" type="range" min="0" max="100" value="80" style="width:66px" />
   </div>
 
-  <canvas id="miniScope" class="scope-mini" width="118" height="30"></canvas>
+  <canvas id="miniScope" class="scope-mini" width="104" height="30"></canvas>
 
   <div class="spacer"></div>
 
   <div class="actions">
     <button id="btnOpen" class="ghost" title="開啟 .spes 檔案">📂 開啟</button>
-    <button id="btnSave" class="ghost" title="存回 .spes（⌘S）">💾 存 .spes</button>
+    <button id="btnSave" class="ghost" title="存回 .spes（⌘S）">💾 存檔</button>
     <button id="btnExport" class="ghost" title="經 SPES VM 匯出 WAV">⬇ WAV</button>
     <button id="btnVmRun" class="vm-btn" title="送進 asm.py 與 ./vm 編譯渲染並以原生音訊播放">⚡ VM 編譯試聽</button>
   </div>
@@ -413,7 +418,9 @@
   <select id="selPatLen" title="Pattern 長度（八分音符步數）">
     <option value="8">1 小節 (8步)</option>
     <option value="16">2 小節 (16步)</option>
+    <option value="24">4 小節 6/8 (24步)</option>
     <option value="32">4 小節 (32步)</option>
+    <option value="48">8 小節 6/8 (48步)</option>
     <option value="64" selected>8 小節 (64步)</option>
   </select>
   <div class="spacer"></div>
@@ -578,9 +585,12 @@
   const state = {
     filePath: "music.spes",
     fileName: "music.spes",
+    songTitle: "",
+    instrument: "chiptune", // "piano" | "chiptune"
+    songs: [],
     bpm: 150,
     masterVol: 0.80,
-    mode: "pattern", // "pattern" | "song"
+    mode: "song", // "pattern" | "song"
     activeChannel: 0, // 0=lead, 1=harm, 2=bass
     activePattern: "pat_a_intro",
     patterns: {},     // name -> Array<{lead, harm, bass, drum}>
@@ -593,6 +603,35 @@
     playStep: -1,
     playOrderIdx: 0,
   };
+
+  function applyInstrumentMeta(inst) {
+    state.instrument = (inst === "piano") ? "piano" : "chiptune";
+    if (state.instrument === "piano") {
+      CHANNELS[0].name = "CH1 RH MELODY";
+      CHANNELS[0].sub  = "Acoustic Piano (Wavetable)";
+      CHANNELS[1].name = "CH2 MID ARP";
+      CHANNELS[1].sub  = "Piano Arpeggio / Harmony";
+      CHANNELS[2].name = "CH3 LH BASS";
+      CHANNELS[2].sub  = "Grand Piano Bass";
+      CHANNELS[3].name = "CH4 FX / PEDAL";
+      CHANNELS[3].sub  = "Hall Reverb + Fade Flag";
+    } else {
+      CHANNELS[0].name = "CH1 LEAD";
+      CHANNELS[0].sub  = "25% Duty Pulse";
+      CHANNELS[1].name = "CH2 HARM";
+      CHANNELS[1].sub  = "12.5% Duty Pulse";
+      CHANNELS[2].name = "CH3 BASS";
+      CHANNELS[2].sub  = "Triangle Wave";
+      CHANNELS[3].name = "CH4 DRUM";
+      CHANNELS[3].sub  = "Kick + Xorshift32";
+    }
+    const bp = document.getElementById("btnInstPiano");
+    const bc = document.getElementById("btnInstChip");
+    if (bp && bc) {
+      bp.className = state.instrument === "piano" ? "is-on" : "";
+      bc.className = state.instrument === "chiptune" ? "is-on" : "";
+    }
+  }
 
   function makeEmptySteps(n = 16) {
     return Array.from({ length: n }, () => ({ lead: 0, harm: 0, bass: 0, drum: 0 }));
@@ -614,9 +653,15 @@
     if (mStep) {
       const sps = parseInt(mStep[1], 10);
       if (sps > 500 && sps < 40000) {
-        bpm = Math.max(60, Math.min(240, Math.round((SR * 30) / sps)));
+        bpm = Math.max(50, Math.min(240, Math.round((SR * 30) / sps)));
       }
     }
+
+    // Extract optional metadata (@instrument: piano, @title: ...)
+    const mInst = src.match(/@instrument:\s*([a-z0-9_-]+)/i);
+    const instrument = mInst ? mInst[1].toLowerCase() : "chiptune";
+    const mTitle = src.match(/@title:\s*(.+)/i);
+    const title = mTitle ? mTitle[1].trim() : "";
 
     // Preserve engine code above `song_order:`
     const soIdx = src.indexOf("song_order:");
@@ -659,7 +704,7 @@
       patterns["pat_1"] = makeEmptySteps(16);
       order.push("pat_1");
     }
-    return { bpm, patterns, order, engineHeader };
+    return { bpm, patterns, order, engineHeader, instrument, title };
   }
 
   function stepToWord(st) {
@@ -713,13 +758,17 @@
   }
 
   // ==========================================================================
-  // 5. Real-Time WebAudio SPES-32 Chiptune Synth (Instant Preview)
+  // 5. Real-Time WebAudio Synth (Grand Piano + Hall Reverb & 8-Bit Chiptune)
   // ==========================================================================
   let audioCtx = null;
   let masterGain = null;
+  let pianoDryGain = null;
+  let pianoRevSend = null;
   let analyser = null;
   let pulse25Wave = null;
   let pulse12Wave = null;
+  let pianoWave = null;
+  let pianoBassWave = null;
   let noiseBuf = null;
 
   function ensureAudio() {
@@ -730,13 +779,38 @@
     const AC = window.AudioContext || window.webkitAudioContext;
     audioCtx = new AC();
     masterGain = audioCtx.createGain();
-    masterGain.gain.value = state.masterVol * 0.45;
+    masterGain.gain.value = state.masterVol * 0.48;
     analyser = audioCtx.createAnalyser();
     analyser.fftSize = 256;
     masterGain.connect(analyser);
     analyser.connect(audioCtx.destination);
 
-    // Build authentic 25% & 12.5% Pulse PeriodicWaves
+    // Stereo algorithmic hall reverb for Piano mode
+    pianoDryGain = audioCtx.createGain();
+    pianoDryGain.gain.value = 0.82;
+    pianoDryGain.connect(masterGain);
+
+    const convolver = audioCtx.createConvolver();
+    const irDur = 1.9;
+    const irLen = Math.floor(audioCtx.sampleRate * irDur);
+    const irBuf = audioCtx.createBuffer(2, irLen, audioCtx.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = irBuf.getChannelData(ch);
+      let lp = 0;
+      for (let i = 0; i < irLen; i++) {
+        const env = Math.pow(1 - i / irLen, 2.6);
+        const white = (Math.random() * 2 - 1);
+        lp = lp * 0.72 + white * 0.28; // warm darkened hall tail
+        data[i] = lp * env * 0.45;
+      }
+    }
+    convolver.buffer = irBuf;
+    pianoRevSend = audioCtx.createGain();
+    pianoRevSend.gain.value = 0.42;
+    pianoRevSend.connect(convolver);
+    convolver.connect(masterGain);
+
+    // Build authentic 25% & 12.5% Pulse PeriodicWaves (Chiptune)
     function makePulse(duty) {
       const N = 32;
       const real = new Float32Array(N);
@@ -748,6 +822,16 @@
     }
     pulse25Wave = makePulse(0.25);
     pulse12Wave = makePulse(0.125);
+
+    // Build warm acoustic piano PeriodicWaves
+    function makeHarmonics(amps) {
+      const real = new Float32Array(amps.length + 1);
+      const imag = new Float32Array(amps.length + 1);
+      for (let i = 0; i < amps.length; i++) imag[i + 1] = amps[i];
+      return audioCtx.createPeriodicWave(real, imag);
+    }
+    pianoWave = makeHarmonics([1.0, 0.44, 0.20, 0.10, 0.045, 0.02]);
+    pianoBassWave = makeHarmonics([1.0, 0.34, 0.14, 0.05, 0.02]);
 
     // Pre-generate retro LFSR-like noise buffer
     const len = audioCtx.sampleRate * 0.5;
@@ -773,10 +857,48 @@
     ensureAudio();
     const t = audioCtx.currentTime;
     const freq = noteIdxToFreq(noteIdx);
-    const osc = audioCtx.createOscillator();
-    const g = audioCtx.createGain();
     const chVol = CHANNELS[chIdx].vol;
 
+    if (state.instrument === "piano") {
+      // Lush Acoustic Grand Piano voice: slight unison detune + dynamic LP hammer filter + pedal release
+      const osc1 = audioCtx.createOscillator();
+      const osc2 = audioCtx.createOscillator();
+      const flt = audioCtx.createBiquadFilter();
+      const g = audioCtx.createGain();
+
+      osc1.setPeriodicWave(chIdx === 2 ? pianoBassWave : pianoWave);
+      osc2.setPeriodicWave(chIdx === 2 ? pianoBassWave : pianoWave);
+      osc1.frequency.setValueAtTime(freq, t);
+      osc2.frequency.setValueAtTime(freq * 1.0014, t); // warm piano string chorus
+
+      flt.type = "lowpass";
+      const bright = chIdx === 0 ? Math.min(5200, freq * 6.5) : (chIdx === 1 ? Math.min(3600, freq * 5.0) : Math.min(1800, freq * 4.5));
+      const body   = chIdx === 0 ? Math.min(1500, freq * 2.4) : (chIdx === 1 ? Math.min(1100, freq * 2.1) : Math.min(700, freq * 2.0));
+      flt.frequency.setValueAtTime(bright, t);
+      flt.frequency.exponentialRampToValueAtTime(Math.max(180, body), t + Math.min(0.65, durSec + 0.25));
+      flt.Q.value = 0.7;
+
+      const peak = (chIdx === 0 ? 0.34 : (chIdx === 1 ? 0.21 : 0.30)) * chVol;
+      const tail = Math.max(durSec + 0.55, chIdx === 2 ? 1.65 : 1.15);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(peak, t + 0.009); // crisp felt hammer attack
+      g.gain.exponentialRampToValueAtTime(peak * 0.42, t + 0.18);
+      g.gain.exponentialRampToValueAtTime(0.0008, t + tail);
+
+      osc1.connect(flt);
+      osc2.connect(flt);
+      flt.connect(g);
+      g.connect(pianoDryGain);
+      g.connect(pianoRevSend);
+      osc1.start(t);
+      osc2.start(t);
+      osc1.stop(t + tail + 0.03);
+      osc2.stop(t + tail + 0.03);
+      return;
+    }
+
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
     if (chIdx === 0) {
       osc.setPeriodicWave(pulse25Wave);
       g.gain.setValueAtTime(0.28 * chVol, t);
@@ -1578,6 +1700,52 @@
     }
   });
 
+  document.getElementById("btnInstPiano").onclick = () => {
+    applyInstrumentMeta("piano");
+    renderChannelRack();
+    renderPianoRoll();
+    setStatus("已切換預覽音色：🎹 平台鋼琴 + 廳堂殘響");
+  };
+  document.getElementById("btnInstChip").onclick = () => {
+    applyInstrumentMeta("chiptune");
+    renderChannelRack();
+    renderPianoRoll();
+    setStatus("已切換預覽音色：🎮 8-bit 晶片音樂");
+  };
+
+  function populateSongSelector(songs, currentPath) {
+    state.songs = songs || [];
+    const sel = document.getElementById("selSong");
+    sel.innerHTML = "";
+    if (state.songs.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = currentPath || "";
+      opt.textContent = state.songTitle || state.fileName;
+      sel.appendChild(opt);
+      return;
+    }
+    for (const s of state.songs) {
+      const opt = document.createElement("option");
+      opt.value = s.path;
+      const icon = s.instrument === "piano" ? "🎹 " : "🎮 ";
+      opt.textContent = icon + (s.title || s.name);
+      if (s.path === currentPath || s.name === state.fileName) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  }
+
+  document.getElementById("selSong").onchange = async (e) => {
+    const targetPath = e.target.value;
+    if (!targetPath) return;
+    stopAll();
+    const res = await nativeCall("loadSong", { path: targetPath });
+    if (res.ok && res.content) {
+      loadParsedFromText(res.content, res.path, res.name);
+    } else {
+      setStatus(res.error || "無法載入曲目", "#f87171");
+    }
+  };
+
   function renderAll() {
     renderChannelRack();
     renderPatternTabs();
@@ -1585,36 +1753,48 @@
     renderPianoRoll();
     renderPlaylist();
     updateAsmView();
+    updateTransportUI();
   }
 
   function loadParsedFromText(text, path, name) {
     const parsed = parseSpesSource(text);
     state.filePath = path;
     state.fileName = name;
+    state.songTitle = parsed.title || name;
     state.bpm = parsed.bpm;
     state.patterns = parsed.patterns;
     state.order = parsed.order;
     state.engineHeader = parsed.engineHeader;
     state.activePattern = state.order[0] || Object.keys(state.patterns)[0];
+    applyInstrumentMeta(parsed.instrument);
     document.getElementById("inputBpm").value = state.bpm;
-    document.getElementById("fileLabel").textContent = `${name} • 組合語言音樂工作站`;
+    const modeTag = state.instrument === "piano" ? "🎹 鋼琴模式" : "🎮 8-bit 模式";
+    document.getElementById("fileLabel").textContent = `${state.songTitle} • ${modeTag}`;
+    const sel = document.getElementById("selSong");
+    if (sel) {
+      for (const opt of sel.options) {
+        if (opt.value === path) { sel.value = path; break; }
+      }
+    }
     renderAll();
 
     // Scroll Piano Roll to center around A4/C5
     const scroll = document.getElementById("rollScroll");
     scroll.scrollTop = (MAX_NOTE - 42) * ROW_H;
-    setStatus(`已載入 ${name} (${Object.keys(state.patterns).length} patterns)`);
+    setStatus(`已載入 ${state.songTitle} (${Object.keys(state.patterns).length} patterns, ${state.bpm} BPM)`);
   }
 
-  // Bootstrap from native host (music.spes)
+  // Bootstrap from native host (Idea 22 / built-in song library)
   (async () => {
     const res = await nativeCall("initLoad");
     if (res.ok && res.content) {
+      populateSongSelector(res.songs || [], res.path);
       loadParsedFromText(res.content, res.path, res.name);
     } else {
       state.patterns = { pat_1: makeEmptySteps(16) };
       state.order = ["pat_1"];
       state.activePattern = "pat_1";
+      applyInstrumentMeta("piano");
       renderAll();
       setStatus("已開啟空白專案");
     }

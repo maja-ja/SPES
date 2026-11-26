@@ -126,11 +126,39 @@ final class SpesDawDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHan
 
         switch action {
         case "initLoad":
-            let path = (baseDir as NSString).appendingPathComponent("music.spes")
-            if let text = try? String(contentsOfFile: path, encoding: .utf8) {
-                resolveJS(id: id, result: ["ok": true, "path": path, "name": "music.spes", "content": text])
+            let songs = scanSongs()
+            let ideaPath = (baseDir as NSString).appendingPathComponent("songs/idea_22.spes")
+            let fallbackPath = (baseDir as NSString).appendingPathComponent("music.spes")
+            let target = FileManager.default.fileExists(atPath: ideaPath) ? ideaPath : fallbackPath
+            if let text = try? String(contentsOfFile: target, encoding: .utf8) {
+                resolveJS(id: id, result: [
+                    "ok": true,
+                    "path": target,
+                    "name": (target as NSString).lastPathComponent,
+                    "content": text,
+                    "songs": songs,
+                ])
             } else {
-                resolveJS(id: id, result: ["ok": false, "error": "找不到 music.spes"])
+                resolveJS(id: id, result: ["ok": false, "error": "找不到音樂檔案", "songs": songs])
+            }
+
+        case "listSongs":
+            resolveJS(id: id, result: ["ok": true, "songs": scanSongs()])
+
+        case "loadSong":
+            var targetPath = payload["path"] as? String ?? ""
+            if !targetPath.hasPrefix("/") {
+                targetPath = (baseDir as NSString).appendingPathComponent(targetPath)
+            }
+            if let text = try? String(contentsOfFile: targetPath, encoding: .utf8) {
+                resolveJS(id: id, result: [
+                    "ok": true,
+                    "path": targetPath,
+                    "name": (targetPath as NSString).lastPathComponent,
+                    "content": text,
+                ])
+            } else {
+                resolveJS(id: id, result: ["ok": false, "error": "無法讀取 \(targetPath)"])
             }
 
         case "openSpes":
@@ -242,6 +270,68 @@ final class SpesDawDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHan
         }
     }
 
+    private func parseMeta(filePath: String) -> (title: String, subtitle: String, instrument: String) {
+        let fname = (filePath as NSString).lastPathComponent
+        var title = (fname as NSString).deletingPathExtension
+        var subtitle = ""
+        var instrument = "chiptune"
+        if let text = try? String(contentsOfFile: filePath, encoding: .utf8) {
+            for line in text.split(separator: "\n").prefix(20) {
+                let s = line.trimmingCharacters(in: .whitespaces)
+                if let r = s.range(of: "@title:") {
+                    title = String(s[r.upperBound...]).trimmingCharacters(in: .whitespaces)
+                } else if let r = s.range(of: "@subtitle:") {
+                    subtitle = String(s[r.upperBound...]).trimmingCharacters(in: .whitespaces)
+                } else if let r = s.range(of: "@instrument:") {
+                    instrument = String(s[r.upperBound...]).trimmingCharacters(in: .whitespaces).lowercased()
+                }
+            }
+            if fname == "music.spes" && title == "music" {
+                title = "Korobeiniki (俄羅斯方塊)"
+                subtitle = "A Minor • 8-Bit Chiptune • 150 BPM"
+            }
+        }
+        return (title, subtitle, instrument)
+    }
+
+    private func scanSongs() -> [[String: String]] {
+        var items: [[String: String]] = []
+        let fm = FileManager.default
+        let songsDir = (baseDir as NSString).appendingPathComponent("songs")
+        if let files = try? fm.contentsOfDirectory(atPath: songsDir) {
+            let preferred = ["idea_22.spes", "river_flows_in_you.spes", "canon_in_d.spes", "fur_elise.spes", "gymnopedie_no1.spes"]
+            let sorted = files.filter { $0.hasSuffix(".spes") }.sorted { a, b in
+                let ia = preferred.firstIndex(of: a) ?? 999
+                let ib = preferred.firstIndex(of: b) ?? 999
+                if ia != ib { return ia < ib }
+                return a < b
+            }
+            for f in sorted {
+                let full = (songsDir as NSString).appendingPathComponent(f)
+                let meta = parseMeta(filePath: full)
+                items.append([
+                    "path": full,
+                    "name": f,
+                    "title": meta.title,
+                    "subtitle": meta.subtitle,
+                    "instrument": meta.instrument,
+                ])
+            }
+        }
+        let mainMusic = (baseDir as NSString).appendingPathComponent("music.spes")
+        if fm.fileExists(atPath: mainMusic) {
+            let meta = parseMeta(filePath: mainMusic)
+            items.append([
+                "path": mainMusic,
+                "name": "music.spes",
+                "title": meta.title,
+                "subtitle": meta.subtitle,
+                "instrument": meta.instrument,
+            ])
+        }
+        return items
+    }
+
     private func compileSpes(spesPath: String, content: String, completion: @escaping ([String: Any]) -> Void) {
         let bDir = baseDir
         DispatchQueue.global(qos: .userInitiated).async {
@@ -250,8 +340,9 @@ final class SpesDawDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHan
                 try content.write(toFile: spesPath, atomically: true, encoding: .utf8)
 
                 let stem = ((spesPath as NSString).lastPathComponent as NSString).deletingPathExtension
-                let binPath = (bDir as NSString).appendingPathComponent("\(stem).bin")
-                let wavPath = (bDir as NSString).appendingPathComponent("\(stem).wav")
+                let tmpDir = NSTemporaryDirectory()
+                let binPath = (tmpDir as NSString).appendingPathComponent("spes_\(stem).bin")
+                let wavPath = (tmpDir as NSString).appendingPathComponent("spes_\(stem).wav")
                 let asmPy   = (bDir as NSString).appendingPathComponent("asm.py")
                 let vmBin   = (bDir as NSString).appendingPathComponent("vm")
 

@@ -1,0 +1,983 @@
+; ============================================================================
+; @title: Für Elise (Beethoven)
+; @subtitle: A Minor • 3/8 Classical Piano • 132 BPM
+; @instrument: piano
+; ============================================================================
+; 3-Voice Acoustic Piano Synthesizer + Hall Reverb in Pure SPES-32 Assembly
+; Runs on UNCHANGED vm.c and assembles with asm.py!
+;
+; Architecture:
+;   - 22050 Hz, 16-bit Signed PCM, Mono RIFF/WAVE emitted to MMIO_UART_TX
+;   - 128-entry Additive Piano Wavetable (Ch1 RH Melody, Ch2 Mid Arpeggio)
+;   - 128-entry Warm Grand Bass Wavetable (Ch3 LH Bass)
+;   - Exponential piano string decay + click-free damper release
+;   - 4096-sample (~186 ms) circular Hall Reverb feedback delay line @ 0x7000
+; ============================================================================
+
+.org 0x0000
+    .word 0x0000                ; IVT_SYSCALL
+    .word 0x0000                ; IVT_TIMER
+    .word 0x0000                ; IVT_FAULT
+
+.org 0x1000
+_start:
+    LDI SP, 0xEFFC              ; Initialize stack pointer
+    LDI R13, 0xF000             ; R13 = MMIO_UART_TX (preserved globally)
+    LDI R14, 0x6000             ; R14 = STATE_BASE   (preserved globally)
+
+    ; Zero-initialize synth state block [0x6000 .. 0x6040]
+    LDI R0, 0
+    LDI R1, 0
+init_state_loop:
+    ADD R2, R14, R1
+    ST [R2], R0
+    ADDI R1, R1, 4
+    CMPI R1, 64
+    JLT init_state_loop
+
+    ; Zero-initialize 4096-word circular reverb buffer [0x7000 .. 0xAFFC]
+    LDI R1, 0x7000
+    LDI R3, 0xB000
+init_reverb_loop:
+    ST [R1], R0
+    ADDI R1, R1, 4
+    CMP R1, R3
+    JLT init_reverb_loop
+
+    ; Pass 1: Count total steps across song_order
+    CALL count_total_steps      ; Returns R0 = total_steps
+
+    ; Emit 44-byte RIFF/WAVE header directly to UART TX
+    CALL emit_wav_header
+
+    ; Pass 2: Play all patterns in song_order
+    LDI R9, song_order
+order_loop:
+    LD R10, [R9]
+    CMPI R10, 0
+    JEQ song_done
+
+pat_loop:
+    LD R0, [R10]
+    CMPI R0, -1
+    JEQ pat_done
+
+    CALL trigger_step
+    CALL render_step
+
+    ADDI R10, R10, 4
+    JMP pat_loop
+
+pat_done:
+    ADDI R9, R9, 4
+    JMP order_loop
+
+song_done:
+    LDI R4, 0xF010              ; MMIO_SYS_HALT
+    LDI R5, 1
+    ST [R4], R5
+    HLT
+
+; ============================================================================
+; count_total_steps -> R0 = total steps in song_order
+; ============================================================================
+count_total_steps:
+    LDI R0, 0
+    LDI R4, song_order
+cnt_order_loop:
+    LD R5, [R4]
+    CMPI R5, 0
+    JEQ cnt_done
+cnt_pat_loop:
+    LD R6, [R5]
+    CMPI R6, -1
+    JEQ cnt_pat_done
+    ADDI R0, R0, 1
+    ADDI R5, R5, 4
+    JMP cnt_pat_loop
+cnt_pat_done:
+    ADDI R4, R4, 4
+    JMP cnt_order_loop
+cnt_done:
+    RET
+
+; ============================================================================
+; emit_u16 / emit_u32 -> UART TX
+; ============================================================================
+emit_u16:
+    STB [R13], R0
+    LDI R1, 8
+    SHR R2, R0, R1
+    STB [R13], R2
+    RET
+
+emit_u32:
+    STB [R13], R0
+    LDI R1, 8
+    SHR R2, R0, R1
+    STB [R13], R2
+    LDI R1, 16
+    SHR R2, R0, R1
+    STB [R13], R2
+    LDI R1, 24
+    SHR R2, R0, R1
+    STB [R13], R2
+    RET
+
+; ============================================================================
+; emit_wav_header (R0 = total_steps)
+; ============================================================================
+emit_wav_header:
+    PUSH R9
+    PUSH R10
+
+    LDI R1, 10022                ; 5011 samples * 2 bytes
+    MUL R9, R0, R1
+    ADDI R10, R9, 36
+
+    LDI R3, c_riff
+    LD R0, [R3]
+    CALL emit_u32
+
+    MOV R0, R10
+    CALL emit_u32
+
+    LDI R3, c_wave
+    LD R0, [R3]
+    CALL emit_u32
+
+    LDI R3, c_fmt
+    LD R0, [R3]
+    CALL emit_u32
+
+    LDI R0, 16
+    CALL emit_u32
+
+    LDI R0, 1
+    CALL emit_u16
+
+    LDI R0, 1
+    CALL emit_u16
+
+    LDI R0, 22050
+    CALL emit_u32
+
+    LDI R0, 44100
+    CALL emit_u32
+
+    LDI R0, 2
+    CALL emit_u16
+
+    LDI R0, 16
+    CALL emit_u16
+
+    LDI R3, c_data
+    LD R0, [R3]
+    CALL emit_u32
+
+    MOV R0, R9
+    CALL emit_u32
+
+    POP R10
+    POP R9
+    RET
+
+; ============================================================================
+; trigger_step (R0 = packed step word 0xDD_BB_HH_LL)
+; ============================================================================
+trigger_step:
+    LDI R1, 0xFF
+    AND R2, R0, R1              ; R2 = Ch1 RH Melody
+    LDI R3, 8
+    SHR R4, R0, R3
+    AND R4, R4, R1              ; R4 = Ch2 Mid Arpeggio
+    LDI R3, 16
+    SHR R5, R0, R3
+    AND R5, R5, R1              ; R5 = Ch3 LH Bass
+    LDI R3, 24
+    SHR R6, R0, R3              ; R6 = Flags (0x10 = fade)
+
+    ; --- Ch1: Right Hand Melody ---
+    CMPI R2, 0xFF
+    JEQ trig_ch1_done
+    CMPI R2, 0
+    JEQ trig_ch1_damp
+    LDI R1, 2
+    SHL R3, R2, R1
+    LDI R7, freq_table
+    ADD R7, R7, R3
+    LD R8, [R7]
+    ST [R14 + 4], R8            ; ch1_inc
+    LDI R8, 11800
+    ST [R14 + 8], R8            ; ch1_env
+    LDI R8, 0
+    ST [R14 + 12], R8           ; ch1_damp = 0
+    JMP trig_ch1_done
+trig_ch1_damp:
+    LDI R8, 1
+    ST [R14 + 12], R8           ; smooth damper release
+trig_ch1_done:
+
+    ; --- Ch2: Middle Arpeggio / Harmony ---
+    CMPI R4, 0xFF
+    JEQ trig_ch2_done
+    CMPI R4, 0
+    JEQ trig_ch2_damp
+    LDI R1, 2
+    SHL R3, R4, R1
+    LDI R7, freq_table
+    ADD R7, R7, R3
+    LD R8, [R7]
+    ST [R14 + 20], R8           ; ch2_inc
+    LDI R8, 7400
+    ST [R14 + 24], R8           ; ch2_env
+    LDI R8, 0
+    ST [R14 + 28], R8           ; ch2_damp = 0
+    JMP trig_ch2_done
+trig_ch2_damp:
+    LDI R8, 1
+    ST [R14 + 28], R8
+trig_ch2_done:
+
+    ; --- Ch3: Left Hand Bass ---
+    CMPI R5, 0xFF
+    JEQ trig_ch3_done
+    CMPI R5, 0
+    JEQ trig_ch3_damp
+    LDI R1, 2
+    SHL R3, R5, R1
+    LDI R7, freq_table
+    ADD R7, R7, R3
+    LD R8, [R7]
+    ST [R14 + 36], R8           ; ch3_inc
+    LDI R8, 9600
+    ST [R14 + 40], R8           ; ch3_env
+    LDI R8, 0
+    ST [R14 + 44], R8           ; ch3_damp = 0
+    JMP trig_ch3_done
+trig_ch3_damp:
+    LDI R8, 1
+    ST [R14 + 44], R8
+trig_ch3_done:
+
+    ; --- Fade-out Flag (bit 4 = 0x10) ---
+    LDI R1, 0x10
+    AND R7, R6, R1
+    CMPI R7, 0
+    JEQ trig_fade_off
+    LDI R8, 1
+    ST [R14 + 52], R8
+    RET
+trig_fade_off:
+    LDI R8, 0
+    ST [R14 + 52], R8
+    RET
+
+; ============================================================================
+; render_step - Synthesize piano voices + hall reverb and emit PCM to UART TX
+; ============================================================================
+render_step:
+    LDI R11, 0
+
+sample_loop:
+    LDI R0, 0                   ; Signed 32-bit mix accumulator
+
+    ; === Voice 1: Right Hand Melody (Piano Wavetable) ===
+    LD R2, [R14 + 8]
+    CMPI R2, 0
+    JEQ s_ch1_done
+    LD R1, [R14 + 0]
+    LD R3, [R14 + 4]
+    ADD R1, R1, R3
+    ST [R14 + 0], R1
+    LDI R4, 25
+    SHR R5, R1, R4
+    LDI R4, 2
+    SHL R5, R5, R4
+    LDI R6, piano_wave
+    ADD R6, R6, R5
+    LD R5, [R6]
+    LDI R4, 7
+    SHR R6, R2, R4
+    MUL R6, R5, R6
+    ADD R0, R0, R6
+s_ch1_done:
+
+    ; === Voice 2: Middle Arpeggio (Piano Wavetable) ===
+    LD R2, [R14 + 24]
+    CMPI R2, 0
+    JEQ s_ch2_done
+    LD R1, [R14 + 16]
+    LD R3, [R14 + 20]
+    ADD R1, R1, R3
+    ST [R14 + 16], R1
+    LDI R4, 25
+    SHR R5, R1, R4
+    LDI R4, 2
+    SHL R5, R5, R4
+    LDI R6, piano_wave
+    ADD R6, R6, R5
+    LD R5, [R6]
+    LDI R4, 7
+    SHR R6, R2, R4
+    MUL R6, R5, R6
+    ADD R0, R0, R6
+s_ch2_done:
+
+    ; === Voice 3: Left Hand Bass (Warm Bass Wavetable) ===
+    LD R2, [R14 + 40]
+    CMPI R2, 0
+    JEQ s_ch3_done
+    LD R1, [R14 + 32]
+    LD R3, [R14 + 36]
+    ADD R1, R1, R3
+    ST [R14 + 32], R1
+    LDI R4, 25
+    SHR R5, R1, R4
+    LDI R4, 2
+    SHL R5, R5, R4
+    LDI R6, bass_wave
+    ADD R6, R6, R5
+    LD R5, [R6]
+    LDI R4, 7
+    SHR R6, R2, R4
+    MUL R6, R5, R6
+    ADD R0, R0, R6
+s_ch3_done:
+
+    ; === Circular Hall Reverb (4096 samples ~186 ms, 25% feedback) ===
+    LD R1, [R14 + 48]           ; reverb_pos (0..0x3FFC)
+    LDI R2, 0x7000
+    ADD R3, R2, R1              ; addr = 0x7000 + pos
+    LD R4, [R3]                 ; delayed sample
+    ADDI R5, R4, 32768          ; bias to unsigned
+    LDI R6, 2
+    SHR R5, R5, R6              ; / 4
+    ADDI R5, R5, -8192          ; unbias -> delayed / 4
+    ADD R0, R0, R5              ; wet = dry + 0.25 * delayed
+
+    ; === Soft Clamp to [-32767, +32767] ===
+    CMPI R0, 32767
+    JGT s_clamp_hi
+    CMPI R0, -32767
+    JLT s_clamp_lo
+    JMP s_store_rev
+s_clamp_hi:
+    LDI R0, 32767
+    JMP s_store_rev
+s_clamp_lo:
+    LDI R0, -32767
+
+s_store_rev:
+    ST [R3], R0                 ; write wet sample into delay line
+    ADDI R1, R1, 4
+    LDI R6, 0x3FFC
+    AND R1, R1, R6
+    ST [R14 + 48], R1
+
+    ; === Emit 16-bit Signed Little-Endian PCM Sample ===
+    STB [R13], R0
+    LDI R1, 8
+    SHR R2, R0, R1
+    STB [R13], R2
+
+    ; === Update Piano Envelopes every 64 samples (~344 Hz) ===
+    LDI R1, 63
+    AND R2, R11, R1
+    CMPI R2, 0
+    JNE s_next_sample
+
+    LD R7, [R14 + 52]           ; fade_flag
+
+    ; --- Ch1 Decay ---
+    LD R2, [R14 + 8]
+    CMPI R2, 0
+    JEQ env_ch2
+    LDI R4, 8                   ; natural singing piano decay
+    CMPI R7, 0
+    JNE env_ch1_fade
+    LD R3, [R14 + 12]           ; ch1_damp
+    CMPI R3, 0
+    JEQ env_ch1_run
+    LDI R4, 4                   ; smooth damper
+    JMP env_ch1_run
+env_ch1_fade:
+    LDI R4, 6
+env_ch1_run:
+    SHR R5, R2, R4
+    CMPI R5, 0
+    JNE env_ch1_sub
+    LDI R5, 1
+env_ch1_sub:
+    SUB R2, R2, R5
+    CMPI R2, 0
+    JGT env_ch1_st
+    LDI R2, 0
+env_ch1_st:
+    ST [R14 + 8], R2
+
+    ; --- Ch2 Decay ---
+env_ch2:
+    LD R2, [R14 + 24]
+    CMPI R2, 0
+    JEQ env_ch3
+    LDI R4, 8
+    CMPI R7, 0
+    JNE env_ch2_fade
+    LD R3, [R14 + 28]
+    CMPI R3, 0
+    JEQ env_ch2_run
+    LDI R4, 4
+    JMP env_ch2_run
+env_ch2_fade:
+    LDI R4, 6
+env_ch2_run:
+    SHR R5, R2, R4
+    CMPI R5, 0
+    JNE env_ch2_sub
+    LDI R5, 1
+env_ch2_sub:
+    SUB R2, R2, R5
+    CMPI R2, 0
+    JGT env_ch2_st
+    LDI R2, 0
+env_ch2_st:
+    ST [R14 + 24], R2
+
+    ; --- Ch3 Decay (longer resonant bass sustain) ---
+env_ch3:
+    LD R2, [R14 + 40]
+    CMPI R2, 0
+    JEQ s_next_sample
+    LDI R4, 9
+    CMPI R7, 0
+    JNE env_ch3_fade
+    LD R3, [R14 + 44]
+    CMPI R3, 0
+    JEQ env_ch3_run
+    LDI R4, 5
+    JMP env_ch3_run
+env_ch3_fade:
+    LDI R4, 6
+env_ch3_run:
+    SHR R5, R2, R4
+    CMPI R5, 0
+    JNE env_ch3_sub
+    LDI R5, 1
+env_ch3_sub:
+    SUB R2, R2, R5
+    CMPI R2, 0
+    JGT env_ch3_st
+    LDI R2, 0
+env_ch3_st:
+    ST [R14 + 40], R2
+
+s_next_sample:
+    ADDI R11, R11, 1
+    CMPI R11, 5011
+    JLT sample_loop
+    RET
+
+; ============================================================================
+; Constants, Wavetables & Frequency Table
+; ============================================================================
+c_riff:     .word 0x46464952
+c_wave:     .word 0x45564157
+c_fmt:      .word 0x20746D66
+c_data:     .word 0x61746164
+
+piano_wave:
+    .word 0x00000000
+    .word 0x0000000E
+    .word 0x0000001C
+    .word 0x0000002A
+    .word 0x00000037
+    .word 0x00000044
+    .word 0x0000004F
+    .word 0x00000059
+    .word 0x00000062
+    .word 0x0000006A
+    .word 0x00000070
+    .word 0x00000076
+    .word 0x0000007A
+    .word 0x0000007D
+    .word 0x0000007E
+    .word 0x0000007F
+    .word 0x0000007F
+    .word 0x0000007E
+    .word 0x0000007D
+    .word 0x0000007B
+    .word 0x00000078
+    .word 0x00000076
+    .word 0x00000073
+    .word 0x00000070
+    .word 0x0000006D
+    .word 0x0000006A
+    .word 0x00000067
+    .word 0x00000065
+    .word 0x00000062
+    .word 0x0000005F
+    .word 0x0000005D
+    .word 0x0000005A
+    .word 0x00000057
+    .word 0x00000055
+    .word 0x00000052
+    .word 0x0000004F
+    .word 0x0000004D
+    .word 0x0000004A
+    .word 0x00000047
+    .word 0x00000044
+    .word 0x00000040
+    .word 0x0000003D
+    .word 0x0000003A
+    .word 0x00000037
+    .word 0x00000034
+    .word 0x00000031
+    .word 0x0000002E
+    .word 0x0000002B
+    .word 0x00000028
+    .word 0x00000026
+    .word 0x00000023
+    .word 0x00000021
+    .word 0x0000001E
+    .word 0x0000001C
+    .word 0x00000019
+    .word 0x00000017
+    .word 0x00000015
+    .word 0x00000012
+    .word 0x00000010
+    .word 0x0000000D
+    .word 0x0000000B
+    .word 0x00000008
+    .word 0x00000005
+    .word 0x00000003
+    .word 0x00000000
+    .word 0xFFFFFFFD
+    .word 0xFFFFFFFB
+    .word 0xFFFFFFF8
+    .word 0xFFFFFFF5
+    .word 0xFFFFFFF3
+    .word 0xFFFFFFF0
+    .word 0xFFFFFFEE
+    .word 0xFFFFFFEB
+    .word 0xFFFFFFE9
+    .word 0xFFFFFFE7
+    .word 0xFFFFFFE4
+    .word 0xFFFFFFE2
+    .word 0xFFFFFFDF
+    .word 0xFFFFFFDD
+    .word 0xFFFFFFDA
+    .word 0xFFFFFFD8
+    .word 0xFFFFFFD5
+    .word 0xFFFFFFD2
+    .word 0xFFFFFFCF
+    .word 0xFFFFFFCC
+    .word 0xFFFFFFC9
+    .word 0xFFFFFFC6
+    .word 0xFFFFFFC3
+    .word 0xFFFFFFC0
+    .word 0xFFFFFFBC
+    .word 0xFFFFFFB9
+    .word 0xFFFFFFB6
+    .word 0xFFFFFFB3
+    .word 0xFFFFFFB1
+    .word 0xFFFFFFAE
+    .word 0xFFFFFFAB
+    .word 0xFFFFFFA9
+    .word 0xFFFFFFA6
+    .word 0xFFFFFFA3
+    .word 0xFFFFFFA1
+    .word 0xFFFFFF9E
+    .word 0xFFFFFF9B
+    .word 0xFFFFFF99
+    .word 0xFFFFFF96
+    .word 0xFFFFFF93
+    .word 0xFFFFFF90
+    .word 0xFFFFFF8D
+    .word 0xFFFFFF8A
+    .word 0xFFFFFF88
+    .word 0xFFFFFF85
+    .word 0xFFFFFF83
+    .word 0xFFFFFF82
+    .word 0xFFFFFF81
+    .word 0xFFFFFF81
+    .word 0xFFFFFF82
+    .word 0xFFFFFF83
+    .word 0xFFFFFF86
+    .word 0xFFFFFF8A
+    .word 0xFFFFFF90
+    .word 0xFFFFFF96
+    .word 0xFFFFFF9E
+    .word 0xFFFFFFA7
+    .word 0xFFFFFFB1
+    .word 0xFFFFFFBC
+    .word 0xFFFFFFC9
+    .word 0xFFFFFFD6
+    .word 0xFFFFFFE4
+    .word 0xFFFFFFF2
+
+bass_wave:
+    .word 0x00000000
+    .word 0x0000000B
+    .word 0x00000017
+    .word 0x00000022
+    .word 0x0000002C
+    .word 0x00000037
+    .word 0x00000040
+    .word 0x0000004A
+    .word 0x00000052
+    .word 0x0000005A
+    .word 0x00000061
+    .word 0x00000068
+    .word 0x0000006D
+    .word 0x00000072
+    .word 0x00000076
+    .word 0x00000079
+    .word 0x0000007C
+    .word 0x0000007D
+    .word 0x0000007E
+    .word 0x0000007F
+    .word 0x0000007F
+    .word 0x0000007E
+    .word 0x0000007D
+    .word 0x0000007C
+    .word 0x0000007A
+    .word 0x00000079
+    .word 0x00000076
+    .word 0x00000074
+    .word 0x00000072
+    .word 0x0000006F
+    .word 0x0000006D
+    .word 0x0000006A
+    .word 0x00000067
+    .word 0x00000065
+    .word 0x00000062
+    .word 0x0000005F
+    .word 0x0000005C
+    .word 0x00000059
+    .word 0x00000057
+    .word 0x00000054
+    .word 0x00000051
+    .word 0x0000004E
+    .word 0x0000004B
+    .word 0x00000047
+    .word 0x00000044
+    .word 0x00000041
+    .word 0x0000003E
+    .word 0x0000003A
+    .word 0x00000037
+    .word 0x00000033
+    .word 0x00000030
+    .word 0x0000002C
+    .word 0x00000029
+    .word 0x00000025
+    .word 0x00000022
+    .word 0x0000001E
+    .word 0x0000001B
+    .word 0x00000017
+    .word 0x00000014
+    .word 0x00000010
+    .word 0x0000000D
+    .word 0x0000000A
+    .word 0x00000007
+    .word 0x00000003
+    .word 0x00000000
+    .word 0xFFFFFFFD
+    .word 0xFFFFFFF9
+    .word 0xFFFFFFF6
+    .word 0xFFFFFFF3
+    .word 0xFFFFFFF0
+    .word 0xFFFFFFEC
+    .word 0xFFFFFFE9
+    .word 0xFFFFFFE5
+    .word 0xFFFFFFE2
+    .word 0xFFFFFFDE
+    .word 0xFFFFFFDB
+    .word 0xFFFFFFD7
+    .word 0xFFFFFFD4
+    .word 0xFFFFFFD0
+    .word 0xFFFFFFCD
+    .word 0xFFFFFFC9
+    .word 0xFFFFFFC6
+    .word 0xFFFFFFC2
+    .word 0xFFFFFFBF
+    .word 0xFFFFFFBC
+    .word 0xFFFFFFB9
+    .word 0xFFFFFFB5
+    .word 0xFFFFFFB2
+    .word 0xFFFFFFAF
+    .word 0xFFFFFFAC
+    .word 0xFFFFFFA9
+    .word 0xFFFFFFA7
+    .word 0xFFFFFFA4
+    .word 0xFFFFFFA1
+    .word 0xFFFFFF9E
+    .word 0xFFFFFF9B
+    .word 0xFFFFFF99
+    .word 0xFFFFFF96
+    .word 0xFFFFFF93
+    .word 0xFFFFFF91
+    .word 0xFFFFFF8E
+    .word 0xFFFFFF8C
+    .word 0xFFFFFF8A
+    .word 0xFFFFFF87
+    .word 0xFFFFFF86
+    .word 0xFFFFFF84
+    .word 0xFFFFFF83
+    .word 0xFFFFFF82
+    .word 0xFFFFFF81
+    .word 0xFFFFFF81
+    .word 0xFFFFFF82
+    .word 0xFFFFFF83
+    .word 0xFFFFFF84
+    .word 0xFFFFFF87
+    .word 0xFFFFFF8A
+    .word 0xFFFFFF8E
+    .word 0xFFFFFF93
+    .word 0xFFFFFF98
+    .word 0xFFFFFF9F
+    .word 0xFFFFFFA6
+    .word 0xFFFFFFAE
+    .word 0xFFFFFFB6
+    .word 0xFFFFFFC0
+    .word 0xFFFFFFC9
+    .word 0xFFFFFFD4
+    .word 0xFFFFFFDE
+    .word 0xFFFFFFE9
+    .word 0xFFFFFFF5
+
+freq_table:
+    .word 0                     ; 0: Rest
+    .word 0x00C265DB            ;  1: C2
+    .word 0x00CDF517            ;  2: Cs2
+    .word 0x00DA3449            ;  3: D2
+    .word 0x00E72DE9            ;  4: Ds2
+    .word 0x00F4ED0D            ;  5: E2
+    .word 0x01037D73            ;  6: F2
+    .word 0x0112EB8D            ;  7: Fs2
+    .word 0x01234489            ;  8: G2
+    .word 0x01349660            ;  9: Gs2
+    .word 0x0146EFDD            ; 10: A2
+    .word 0x015A60AD            ; 11: As2
+    .word 0x016EF96E            ; 12: B2
+    .word 0x0184CBB7            ; 13: C3
+    .word 0x019BEA2E            ; 14: Cs3
+    .word 0x01B46893            ; 15: D3
+    .word 0x01CE5BD3            ; 16: Ds3
+    .word 0x01E9DA1A            ; 17: E3
+    .word 0x0206FAE6            ; 18: F3
+    .word 0x0225D71A            ; 19: Fs3
+    .word 0x02468913            ; 20: G3
+    .word 0x02692CC0            ; 21: Gs3
+    .word 0x028DDFB9            ; 22: A3
+    .word 0x02B4C15B            ; 23: As3
+    .word 0x02DDF2DC            ; 24: B3
+    .word 0x0309976E            ; 25: C4
+    .word 0x0337D45B            ; 26: Cs4
+    .word 0x0368D125            ; 27: D4
+    .word 0x039CB7A6            ; 28: Ds4
+    .word 0x03D3B434            ; 29: E4
+    .word 0x040DF5CD            ; 30: F4
+    .word 0x044BAE34            ; 31: Fs4
+    .word 0x048D1225            ; 32: G4
+    .word 0x04D2597F            ; 33: Gs4
+    .word 0x051BBF73            ; 34: A4
+    .word 0x056982B5            ; 35: As4
+    .word 0x05BBE5B7            ; 36: B4
+    .word 0x06132EDC            ; 37: C5
+    .word 0x066FA8B7            ; 38: Cs5
+    .word 0x06D1A24A            ; 39: D5
+    .word 0x07396F4B            ; 40: Ds5
+    .word 0x07A76869            ; 41: E5
+    .word 0x081BEB99            ; 42: F5
+    .word 0x08975C67            ; 43: Fs5
+    .word 0x091A244A            ; 44: G5
+    .word 0x09A4B2FF            ; 45: Gs5
+    .word 0x0A377EE6            ; 46: A5
+    .word 0x0AD3056B            ; 47: As5
+    .word 0x0B77CB6E            ; 48: B5
+    .word 0x0C265DB8            ; 49: C6
+
+
+song_order:
+    .word pat_a1
+    .word pat_b
+    .word pat_outro
+    .word 0                     ; End of song
+
+pat_a1:
+    ; --- Bar 1 ---
+    .word 0x00000000  ; L:--  H:--  B:--  D:-
+    .word 0x00000000  ; L:--  H:--  B:--  D:-
+    .word 0x00000000  ; L:--  H:--  B:--  D:-
+    .word 0x00000000  ; L:--  H:--  B:--  D:-
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x00000028  ; L:Ds5 H:--  B:--  D:-
+    ; --- Bar 2 ---
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x00000028  ; L:Ds5 H:--  B:--  D:-
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x00000024  ; L:B4  H:--  B:--  D:-
+    .word 0x00000027  ; L:D5  H:--  B:--  D:-
+    .word 0x00000025  ; L:C5  H:--  B:--  D:-
+    ; --- Bar 3 ---
+    .word 0x000A0022  ; L:A4  H:--  B:A2  D:-
+    .word 0x00FF11FF  ; L:..  H:E3  B:..  D:-
+    .word 0x00FF1600  ; L:--  H:A3  B:..  D:-
+    .word 0x00000019  ; L:C4  H:--  B:--  D:-
+    .word 0x0000001D  ; L:E4  H:--  B:--  D:-
+    .word 0x00000022  ; L:A4  H:--  B:--  D:-
+    ; --- Bar 4 ---
+    .word 0x00050024  ; L:B4  H:--  B:E2  D:-
+    .word 0x00FF11FF  ; L:..  H:E3  B:..  D:-
+    .word 0x00FF1500  ; L:--  H:Gs3 B:..  D:-
+    .word 0x0000001D  ; L:E4  H:--  B:--  D:-
+    .word 0x00000021  ; L:Gs4 H:--  B:--  D:-
+    .word 0x00000024  ; L:B4  H:--  B:--  D:-
+    ; --- Bar 5 ---
+    .word 0x000A0025  ; L:C5  H:--  B:A2  D:-
+    .word 0x00FF11FF  ; L:..  H:E3  B:..  D:-
+    .word 0x00FF1600  ; L:--  H:A3  B:..  D:-
+    .word 0x0000001D  ; L:E4  H:--  B:--  D:-
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x00000028  ; L:Ds5 H:--  B:--  D:-
+    ; --- Bar 6 ---
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x00000028  ; L:Ds5 H:--  B:--  D:-
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x00000024  ; L:B4  H:--  B:--  D:-
+    .word 0x00000027  ; L:D5  H:--  B:--  D:-
+    .word 0x00000025  ; L:C5  H:--  B:--  D:-
+    ; --- Bar 7 ---
+    .word 0x000A0022  ; L:A4  H:--  B:A2  D:-
+    .word 0x00FF11FF  ; L:..  H:E3  B:..  D:-
+    .word 0x00FF1600  ; L:--  H:A3  B:..  D:-
+    .word 0x00000019  ; L:C4  H:--  B:--  D:-
+    .word 0x0000001D  ; L:E4  H:--  B:--  D:-
+    .word 0x00000022  ; L:A4  H:--  B:--  D:-
+    ; --- Bar 8 ---
+    .word 0x00050024  ; L:B4  H:--  B:E2  D:-
+    .word 0x00FF11FF  ; L:..  H:E3  B:..  D:-
+    .word 0x00FF1500  ; L:--  H:Gs3 B:..  D:-
+    .word 0x0000001D  ; L:E4  H:--  B:--  D:-
+    .word 0x00000025  ; L:C5  H:--  B:--  D:-
+    .word 0x00000024  ; L:B4  H:--  B:--  D:-
+    .word 0xFFFFFFFF  ; End of pattern
+
+pat_b:
+    ; --- Bar 1 ---
+    .word 0x000A0022  ; L:A4  H:--  B:A2  D:-
+    .word 0x00FF11FF  ; L:..  H:E3  B:..  D:-
+    .word 0x00FF1600  ; L:--  H:A3  B:..  D:-
+    .word 0x00000024  ; L:B4  H:--  B:--  D:-
+    .word 0x00000025  ; L:C5  H:--  B:--  D:-
+    .word 0x00000027  ; L:D5  H:--  B:--  D:-
+    ; --- Bar 2 ---
+    .word 0x000D0029  ; L:E5  H:--  B:C3  D:-
+    .word 0x00FF14FF  ; L:..  H:G3  B:..  D:-
+    .word 0x00FF1920  ; L:G4  H:C4  B:..  D:-
+    .word 0x0000002A  ; L:F5  H:--  B:--  D:-
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x00000027  ; L:D5  H:--  B:--  D:-
+    ; --- Bar 3 ---
+    .word 0x000800FF  ; L:..  H:--  B:G2  D:-
+    .word 0x00FF14FF  ; L:..  H:G3  B:..  D:-
+    .word 0x00FF181E  ; L:F4  H:B3  B:..  D:-
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x00000027  ; L:D5  H:--  B:--  D:-
+    .word 0x00000025  ; L:C5  H:--  B:--  D:-
+    ; --- Bar 4 ---
+    .word 0x000A00FF  ; L:..  H:--  B:A2  D:-
+    .word 0x00FF11FF  ; L:..  H:E3  B:..  D:-
+    .word 0x00FF161D  ; L:E4  H:A3  B:..  D:-
+    .word 0x00000027  ; L:D5  H:--  B:--  D:-
+    .word 0x00000025  ; L:C5  H:--  B:--  D:-
+    .word 0x00000024  ; L:B4  H:--  B:--  D:-
+    ; --- Bar 5 ---
+    .word 0x000500FF  ; L:..  H:--  B:E2  D:-
+    .word 0x00FF11FF  ; L:..  H:E3  B:..  D:-
+    .word 0x00FF151D  ; L:E4  H:Gs3 B:..  D:-
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x0000001D  ; L:E4  H:--  B:--  D:-
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    ; --- Bar 6 ---
+    .word 0x00050028  ; L:Ds5 H:--  B:E2  D:-
+    .word 0x00FF0029  ; L:E5  H:--  B:..  D:-
+    .word 0x00FF0028  ; L:Ds5 H:--  B:..  D:-
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x00000028  ; L:Ds5 H:--  B:--  D:-
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    ; --- Bar 7 ---
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x00000028  ; L:Ds5 H:--  B:--  D:-
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x00000024  ; L:B4  H:--  B:--  D:-
+    .word 0x00000027  ; L:D5  H:--  B:--  D:-
+    .word 0x00000025  ; L:C5  H:--  B:--  D:-
+    ; --- Bar 8 ---
+    .word 0x000A0022  ; L:A4  H:--  B:A2  D:-
+    .word 0x00FF11FF  ; L:..  H:E3  B:..  D:-
+    .word 0x00FF1600  ; L:--  H:A3  B:..  D:-
+    .word 0x00000019  ; L:C4  H:--  B:--  D:-
+    .word 0x0000001D  ; L:E4  H:--  B:--  D:-
+    .word 0x00000022  ; L:A4  H:--  B:--  D:-
+    .word 0xFFFFFFFF  ; End of pattern
+
+pat_outro:
+    ; --- Bar 1 ---
+    .word 0x00050024  ; L:B4  H:--  B:E2  D:-
+    .word 0x00FF11FF  ; L:..  H:E3  B:..  D:-
+    .word 0x00FF1500  ; L:--  H:Gs3 B:..  D:-
+    .word 0x0000001D  ; L:E4  H:--  B:--  D:-
+    .word 0x00000021  ; L:Gs4 H:--  B:--  D:-
+    .word 0x00000024  ; L:B4  H:--  B:--  D:-
+    ; --- Bar 2 ---
+    .word 0x000A0025  ; L:C5  H:--  B:A2  D:-
+    .word 0x00FF11FF  ; L:..  H:E3  B:..  D:-
+    .word 0x00FF1600  ; L:--  H:A3  B:..  D:-
+    .word 0x0000001D  ; L:E4  H:--  B:--  D:-
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x00000028  ; L:Ds5 H:--  B:--  D:-
+    ; --- Bar 3 ---
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x00000028  ; L:Ds5 H:--  B:--  D:-
+    .word 0x00000029  ; L:E5  H:--  B:--  D:-
+    .word 0x00000024  ; L:B4  H:--  B:--  D:-
+    .word 0x00000027  ; L:D5  H:--  B:--  D:-
+    .word 0x00000025  ; L:C5  H:--  B:--  D:-
+    ; --- Bar 4 ---
+    .word 0x000A0022  ; L:A4  H:--  B:A2  D:-
+    .word 0x00FF11FF  ; L:..  H:E3  B:..  D:-
+    .word 0x00FF1600  ; L:--  H:A3  B:..  D:-
+    .word 0x00000019  ; L:C4  H:--  B:--  D:-
+    .word 0x0000001D  ; L:E4  H:--  B:--  D:-
+    .word 0x00000022  ; L:A4  H:--  B:--  D:-
+    ; --- Bar 5 ---
+    .word 0x00050024  ; L:B4  H:--  B:E2  D:-
+    .word 0x00FF11FF  ; L:..  H:E3  B:..  D:-
+    .word 0x00FF1500  ; L:--  H:Gs3 B:..  D:-
+    .word 0x0000001D  ; L:E4  H:--  B:--  D:-
+    .word 0x00000025  ; L:C5  H:--  B:--  D:-
+    .word 0x00000024  ; L:B4  H:--  B:--  D:-
+    ; --- Bar 6 ---
+    .word 0x000A1922  ; L:A4  H:C4  B:A2  D:-
+    .word 0x00FFFFFF  ; L:..  H:..  B:..  D:-
+    .word 0x00FF1DFF  ; L:..  H:E4  B:..  D:-
+    .word 0x00FFFFFF  ; L:..  H:..  B:..  D:-
+    .word 0x00FFFFFF  ; L:..  H:..  B:..  D:-
+    .word 0x00FFFFFF  ; L:..  H:..  B:..  D:-
+    ; --- Bar 7 ---
+    .word 0x000A1D22  ; L:A4  H:E4  B:A2  D:-
+    .word 0x00FFFFFF  ; L:..  H:..  B:..  D:-
+    .word 0x10FFFFFF  ; L:..  H:..  B:..  D:F
+    .word 0x10FFFFFF  ; L:..  H:..  B:..  D:F
+    .word 0x10FFFFFF  ; L:..  H:..  B:..  D:F
+    .word 0x10FFFFFF  ; L:..  H:..  B:..  D:F
+    ; --- Bar 8 ---
+    .word 0x10FFFFFF  ; L:..  H:..  B:..  D:F
+    .word 0x10FFFFFF  ; L:..  H:..  B:..  D:F
+    .word 0x10FFFFFF  ; L:..  H:..  B:..  D:F
+    .word 0x10FFFFFF  ; L:..  H:..  B:..  D:F
+    .word 0x10FFFFFF  ; L:..  H:..  B:..  D:F
+    .word 0x10FFFFFF  ; L:..  H:..  B:..  D:F
+    .word 0xFFFFFFFF  ; End of pattern
