@@ -14,7 +14,8 @@ Compiled into a **12 KB–15 KB static library (`libspes_qwen.a` / `libspes.a`)*
 | `spes_tf.s` (`SPES-TF`) | Llama FP32, 16-wide NEON, 8 threads | `stories15M.bin` (58 MB) | **911.66 tok/s** | Max logit diff **`4.43e-07`** |
 | `spes_lib.s` (`libspes.a`) | Llama / MoE INT8 Hardware `SDOT`, 8 threads | **15 KB lib** + `stories15M.spq8` | **2,669.9 tok/s** (30 ms / 80 tok) | Max logit diff **`1.16e-06`** |
 | `spes_qwen.s` (`libspes_qwen.a`) | **Qwen2.5-0.5B** INT8 `SDOT`, 4-P-Core lock-free pool, shared INT8 151k vocab | **13 KB lib** + `qwen05.spq9` (473 MB) | **101.63 tok/s** (24 layers, CPU-only) | Live Chinese/Math Q&A verified |
-| `spes_qwen.s` (`libspes_qwen.a`) | **Qwen2.5-1.5B** INT8 `SDOT`, same 13 KB binary (zero code change!) | **13 KB lib** + `qwen15.spq9` (1.44 GB) | **30.64 tok/s** (28 layers, CPU-only) | Kadus 1,639-formula grounded tutor |
+| `spes_qwen.s` (`libspes_qwen.a`) | **Qwen2.5-1.5B** INT8 `SDOT`, same 13 KB binary (zero code change!) | **13 KB lib** + `qwen15.spq9` (1.44 GB) | **31.91 tok/s** (28 layers, CPU-only) | Kadus 1,639-formula grounded tutor |
+| `spes_q4.s` (`libspes_q4.a`) | **Qwen2.5-1.5B 4-bit (`Q4_0`)** Hardware `SDOT`, 4-P-Core lock-free pool | **15 KB lib** + `qwen15.spq4` (920 MB) | **51.29 tok/s** (311 ms load, **+61% vs INT8!**) | Live Traditional Chinese math verified |
 | `spes_tf_moe.s` (MoE-230M) | 6-Layer GQA 12:4, **8 Experts Top-2** INT8 `SDOT` | 241 MB INT8 (~230M params) | **222.72 tok/s** | 8/8 exact token match |
 | `bench_70b.py` (70B Geometry) | **Llama-3-70B** (`dim=8192, hidden=28672, GQA 64:8`), 80 layers | 63.98 GB weight traffic/tok | **1.09 tok/s**, **69.77 GB/s**, **139.5 GOPS** | — |
 | `moe_mt.s` (From-Scratch Training) | 8-Thread **16-Expert Top-2 Sparse MoE** + Aux-Loss-Free Load Balancing | 20.06 MB total (6.06 MB active) | 16 epochs in **6.78 s** (562% CPU) | **76.85%** test acc (baseline 28.94%) |
