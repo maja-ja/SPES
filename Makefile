@@ -73,6 +73,11 @@ demo: build/libspes_qwen.a examples/c_demo.c
 	$(AS) -O2 -arch arm64 examples/c_demo.c build/libspes_qwen.a -lpthread -lm -o build/c_demo
 	./build/c_demo
 
+metal: spes_metal.m
+	@mkdir -p build
+	$(AS) -O3 -arch arm64 -framework Metal -framework Foundation spes_metal.m -o build/spes_metal
+	./build/spes_metal
+
 run: test
 
 clean:
