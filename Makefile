@@ -78,6 +78,11 @@ metal: spes_metal.m
 	$(AS) -O3 -arch arm64 -framework Metal -framework Foundation spes_metal.m -o build/spes_metal
 	./build/spes_metal
 
+hetero: spes_hetero.m
+	@mkdir -p build
+	$(AS) -O3 -arch arm64 -march=armv8.2-a+dotprod -framework Metal -framework Foundation -lpthread spes_hetero.m -o build/spes_hetero
+	./build/spes_hetero
+
 run: test
 
 clean:
