@@ -15,4 +15,5 @@ __pycache__/
 
 # Generated binary datasets & audio renders
 data/*.bin
+data/*.spq8
 *.wav

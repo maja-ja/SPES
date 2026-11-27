@@ -46,6 +46,9 @@ test: build/spes_tf build/spes_tf_moe
 pipe: build/spes_tf_moe
 	python3 spes_pipe.py
 
+chat: build/spes_tf
+	python3 spes_chat.py "Once upon a time, a little robot" 120
+
 run: test
 
 clean:
