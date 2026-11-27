@@ -16,7 +16,7 @@
 .p2align 2
 
 .equ N_THREADS,  8
-.equ MT_THRESH,  256
+.equ MT_THRESH,  512
 .equ MAX_PROMPT, 256
 .equ SPQ8_MAGIC, 0x53505138             // "SPQ8"
 
