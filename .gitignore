@@ -13,7 +13,8 @@ __pycache__/
 *.pyc
 *.pt
 
-# Generated binary datasets & audio renders
+# Generated binary datasets, model caches & audio renders
 data/*.bin
 data/*.spq8
+data/qwen*/
 *.wav

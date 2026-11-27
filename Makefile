@@ -2,7 +2,7 @@ AS = clang
 
 .PHONY: all run test run-nn run-interp run-mb run-moe clean
 
-all: build/nn build/interpreter build/interpreter_mb build/moe_mt build/spes_tf build/spes_tf_moe build/libspes.a build/libspes.dylib
+all: build/nn build/interpreter build/interpreter_mb build/moe_mt build/spes_tf build/spes_tf_moe build/libspes.a build/libspes.dylib build/libspes_qwen.a build/libspes_qwen.dylib
 
 build/nn: nn.s
 	@mkdir -p build
@@ -37,6 +37,16 @@ build/libspes.a: build/libspes.o
 
 build/libspes.dylib: build/libspes.o
 	$(AS) -arch arm64 -dynamiclib -lpthread build/libspes.o -o build/libspes.dylib
+
+build/libspes_qwen.o: spes_qwen.s
+	@mkdir -p build
+	$(AS) -arch arm64 -march=armv8.2-a+dotprod -c spes_qwen.s -o build/libspes_qwen.o
+
+build/libspes_qwen.a: build/libspes_qwen.o
+	ar rcs build/libspes_qwen.a build/libspes_qwen.o
+
+build/libspes_qwen.dylib: build/libspes_qwen.o
+	$(AS) -arch arm64 -dynamiclib -lpthread build/libspes_qwen.o -o build/libspes_qwen.dylib
 
 run-nn: build/nn
 	./build/nn
