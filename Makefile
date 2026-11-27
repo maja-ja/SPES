@@ -2,7 +2,7 @@ AS = clang
 
 .PHONY: all run test run-nn run-interp run-mb run-moe clean
 
-all: build/nn build/interpreter build/interpreter_mb build/moe_mt build/spes_tf
+all: build/nn build/interpreter build/interpreter_mb build/moe_mt build/spes_tf build/spes_tf_moe
 
 build/nn: nn.s
 	@mkdir -p build
@@ -24,6 +24,10 @@ build/spes_tf: spes_tf.s
 	@mkdir -p build
 	$(AS) -arch arm64 -lpthread spes_tf.s -o build/spes_tf
 
+build/spes_tf_moe: spes_tf_moe.s
+	@mkdir -p build
+	$(AS) -arch arm64 -march=armv8.2-a+dotprod -lpthread spes_tf_moe.s -o build/spes_tf_moe
+
 run-nn: build/nn
 	./build/nn
 
@@ -36,8 +40,11 @@ run-mb: build/interpreter_mb
 run-moe: build/moe_mt
 	./build/moe_mt
 
-test: build/spes_tf
+test: build/spes_tf build/spes_tf_moe
 	python3 spes_ts.py
+
+pipe: build/spes_tf_moe
+	python3 spes_pipe.py
 
 run: test
 
