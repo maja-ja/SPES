@@ -1466,6 +1466,15 @@ no_bias:
     // rms_final: dim * 4
     adrp x9, w_rms_final@PAGE
     str  x24, [x9, w_rms_final@PAGEOFF]
+    add  x24, x24, x0, lsl #2
+
+    // If cfg_reserved != 0 -> unshared Q4_0 lm_head right after rms_final!
+    adrp x9, cfg_reserved@PAGE
+    ldr  w15, [x9, cfg_reserved@PAGEOFF]
+    cbz  w15, cls_is_shared
+    adrp x9, w_wcls_q8@PAGE
+    str  x24, [x9, w_wcls_q8@PAGEOFF]
+cls_is_shared:
 
     // Allocate runtime buffers
     adrp x9, cfg_dim@PAGE
