@@ -16,8 +16,9 @@ import struct
 import subprocess
 import tempfile
 
-SPES_TF = "/Users/cpr/SPES/build/spes_tf"
-SPES_TF_MOE = "/Users/cpr/SPES/build/spes_tf_moe"
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+SPES_TF = os.path.join(ROOT_DIR, "build", "spes_tf")
+SPES_TF_MOE = os.path.join(ROOT_DIR, "build", "spes_tf_moe")
 SPQ8_MAGIC = 0x53505138
 
 

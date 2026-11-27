@@ -8,8 +8,10 @@ import ctypes
 import time
 import spes_chat
 
-LIB_PATH = "/Users/cpr/SPES/build/libspes.dylib"
-MODEL_PATH = "/Users/cpr/SPES/data/stories15M.spq8"
+import os
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+LIB_PATH = os.path.join(ROOT_DIR, "build", "libspes.dylib")
+MODEL_PATH = os.path.join(ROOT_DIR, "data", "stories15M.spq8")
 
 
 def main():

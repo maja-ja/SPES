@@ -14,8 +14,9 @@ import os
 import sys
 import time
 
-LIB_PATH = "/Users/cpr/SPES/build/libspes_qwen.dylib"
-MODEL_DIR = "/Users/cpr/SPES/data/qwen05"
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+LIB_PATH = os.path.join(ROOT_DIR, "build", "libspes_qwen.dylib")
+MODEL_DIR = os.path.join(ROOT_DIR, "data", "qwen05")
 SPQ9_PATH = os.path.join(MODEL_DIR, "qwen05.spq9")
 TOK_PATH = os.path.join(MODEL_DIR, "tokenizer.json")
 

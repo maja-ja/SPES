@@ -93,7 +93,8 @@ def build_helper(tmp_dir: str):
 
 
 def main():
-    model_dir = sys.argv[1] if len(sys.argv) > 1 else "/Users/cpr/SPES/data/qwen05"
+    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    model_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(root_dir, "data", "qwen05")
     out_path = sys.argv[2] if len(sys.argv) > 2 else os.path.join(model_dir, "qwen05.spq9")
     seq_len = int(sys.argv[3]) if len(sys.argv) > 3 else 512
 

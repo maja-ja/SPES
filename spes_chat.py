@@ -14,11 +14,12 @@ import struct
 import subprocess
 import sys
 
-TOK_PATH = "/Users/cpr/SPES/data/tokenizer.bin"
-FP32_MODEL = "/Users/cpr/SPES/data/stories15M.bin"
-Q8_MODEL = "/Users/cpr/SPES/data/stories15M.spq8"
-BIN_FP32 = "/Users/cpr/SPES/build/spes_tf"
-BIN_Q8 = "/Users/cpr/SPES/build/spes_tf_moe"
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+TOK_PATH = os.path.join(ROOT_DIR, "data", "tokenizer.bin")
+FP32_MODEL = os.path.join(ROOT_DIR, "data", "stories15M.bin")
+Q8_MODEL = os.path.join(ROOT_DIR, "data", "stories15M.spq8")
+BIN_FP32 = os.path.join(ROOT_DIR, "build", "spes_tf")
+BIN_Q8 = os.path.join(ROOT_DIR, "build", "spes_tf_moe")
 
 
 def load_tokenizer(path: str, vocab_size: int = 32000):
