@@ -1,8 +1,8 @@
 AS = clang
 
-.PHONY: all run run-nn run-interp run-mb run-moe clean
+.PHONY: all run test run-nn run-interp run-mb run-moe clean
 
-all: build/nn build/interpreter build/interpreter_mb build/moe_mt
+all: build/nn build/interpreter build/interpreter_mb build/moe_mt build/spes_tf
 
 build/nn: nn.s
 	@mkdir -p build
@@ -20,6 +20,10 @@ build/moe_mt: moe_mt.s
 	@mkdir -p build
 	$(AS) -arch arm64 -lpthread moe_mt.s -o build/moe_mt
 
+build/spes_tf: spes_tf.s
+	@mkdir -p build
+	$(AS) -arch arm64 -lpthread spes_tf.s -o build/spes_tf
+
 run-nn: build/nn
 	./build/nn
 
@@ -32,7 +36,10 @@ run-mb: build/interpreter_mb
 run-moe: build/moe_mt
 	./build/moe_mt
 
-run: run-moe
+test: build/spes_tf
+	python3 spes_ts.py
+
+run: test
 
 clean:
 	rm -rf build
