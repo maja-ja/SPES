@@ -122,40 +122,11 @@ class QwenBPE:
         return raw.decode("utf-8", errors="replace")
 
 
-def main():
-    args = [a for a in sys.argv[1:] if a != "--greedy"]
-    greedy = "--greedy" in sys.argv[1:]
-    prompt = args[0] if len(args) > 0 else "用繁體中文兩句話解釋什麼是催化劑？"
-    max_new = int(args[1]) if len(args) > 1 else 256
-    temp = 0.0 if greedy else 0.7
-    rep_pen = 1.0 if greedy else 1.18
-
-    tok = QwenBPE(TOK_PATH)
-    im_end = tok.added["<|im_end|>"]
+def run_turn(lib, tok, im_end, max_seq, prompt: str, max_new: int, rep_pen: float, temp: float):
+    lib.spes_reset_kv()
     prompt_ids = tok.encode_chat(prompt)
+    print("SPES-Qwen: ", end="", flush=True)
 
-    lib = ctypes.CDLL(LIB_PATH)
-    lib.spes_load.argtypes = [ctypes.c_char_p]
-    lib.spes_load.restype = ctypes.c_int
-    lib.spes_seq_len.restype = ctypes.c_int
-    lib.spes_forward.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
-    lib.spes_forward.restype = ctypes.c_int
-    lib.spes_sample.argtypes = [
-        ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_float, ctypes.c_float
-    ]
-    lib.spes_sample.restype = ctypes.c_int
-    lib.spes_reset_kv.argtypes = []
-    lib.spes_free.argtypes = []
-
-    t0 = time.perf_counter()
-    rc = lib.spes_load(SPQ9_PATH.encode("utf-8"))
-    assert rc == 0, f"spes_load failed: {rc}"
-    max_seq = lib.spes_seq_len()
-    print(f"=== SPES-Qwen (Pure ARM64 SDOT + ARM64 Top-16 Sampler | seq_len={max_seq}) ===")
-    print(f"Loaded Qwen2.5-0.5B INT8 in {(time.perf_counter()-t0)*1000:.0f} ms | Prompt tokens: {len(prompt_ids)}")
-    print(f"User: {prompt}\nSPES-Qwen: ", end="", flush=True)
-
-    # Prefill prompt
     t_gen = time.perf_counter()
     for pos, tid in enumerate(prompt_ids):
         if pos >= max_seq - 1:
@@ -178,7 +149,6 @@ def main():
         if next_tok == im_end:
             break
         gen_ids.append(next_tok)
-        # Incremental UTF-8 safe streaming print
         full_txt = tok.decode(gen_ids)
         if not full_txt.endswith("\ufffd") and len(full_txt) > printed_len:
             print(full_txt[printed_len:], end="", flush=True)
@@ -194,7 +164,55 @@ def main():
 
     dt = time.perf_counter() - t_gen
     total_toks = len(prompt_ids) + len(gen_ids)
-    print(f"\n\n[Perf: {len(gen_ids)} new tokens ({total_toks} total) in {dt:.2f} s -> {total_toks/dt:.2f} tok/s]")
+    print(f"\n[Perf: {len(gen_ids)} new tokens ({total_toks} total) in {dt:.2f} s -> {total_toks/dt:.2f} tok/s]\n")
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a not in ("--greedy", "--repl")]
+    greedy = "--greedy" in sys.argv[1:]
+    repl = "--repl" in sys.argv[1:] or len(args) == 0
+    max_new = int(args[1]) if len(args) > 1 else 256
+    temp = 0.0 if greedy else 0.7
+    rep_pen = 1.0 if greedy else 1.18
+
+    tok = QwenBPE(TOK_PATH)
+    im_end = tok.added["<|im_end|>"]
+
+    lib = ctypes.CDLL(LIB_PATH)
+    lib.spes_load.argtypes = [ctypes.c_char_p]
+    lib.spes_load.restype = ctypes.c_int
+    lib.spes_seq_len.restype = ctypes.c_int
+    lib.spes_forward.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    lib.spes_forward.restype = ctypes.c_int
+    lib.spes_sample.argtypes = [
+        ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_float, ctypes.c_float
+    ]
+    lib.spes_sample.restype = ctypes.c_int
+    lib.spes_reset_kv.argtypes = []
+    lib.spes_free.argtypes = []
+
+    t0 = time.perf_counter()
+    rc = lib.spes_load(SPQ9_PATH.encode("utf-8"))
+    assert rc == 0, f"spes_load failed: {rc}"
+    max_seq = lib.spes_seq_len()
+    print(f"=== SPES-Qwen (Pure ARM64 SDOT + 4-P-Core Lock-Free Pool | seq_len={max_seq}) ===")
+    print(f"Loaded Qwen2.5-0.5B INT8 in {(time.perf_counter()-t0)*1000:.0f} ms")
+
+    if repl:
+        print("Interactive mode — type your question (or 'quit' to exit).\n")
+        try:
+            while True:
+                q = input("You> ").strip()
+                if not q or q.lower() in ("quit", "exit", "/quit"):
+                    break
+                run_turn(lib, tok, im_end, max_seq, q, max_new, rep_pen, temp)
+        except (EOFError, KeyboardInterrupt):
+            print()
+    else:
+        prompt = args[0]
+        print(f"User: {prompt}")
+        run_turn(lib, tok, im_end, max_seq, prompt, max_new, rep_pen, temp)
+
     lib.spes_free()
 
 

@@ -1,6 +1,6 @@
 AS = clang
 
-.PHONY: all run test run-nn run-interp run-mb run-moe clean
+.PHONY: all run test demo pipe chat run-nn run-interp run-mb run-moe clean
 
 all: build/nn build/interpreter build/interpreter_mb build/moe_mt build/spes_tf build/spes_tf_moe build/libspes.a build/libspes.dylib build/libspes_qwen.a build/libspes_qwen.dylib
 
@@ -68,6 +68,10 @@ pipe: build/spes_tf_moe
 
 chat: build/spes_tf
 	python3 spes_chat.py "Once upon a time, a little robot" 120
+
+demo: build/libspes_qwen.a examples/c_demo.c
+	$(AS) -O2 -arch arm64 examples/c_demo.c build/libspes_qwen.a -lpthread -lm -o build/c_demo
+	./build/c_demo
 
 run: test
 

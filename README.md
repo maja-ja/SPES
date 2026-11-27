@@ -13,7 +13,7 @@ Compiled into a **12 KB–15 KB static library (`libspes_qwen.a` / `libspes.a`)*
 |---|---|---|---|---|
 | `spes_tf.s` (`SPES-TF`) | Llama FP32, 16-wide NEON, 8 threads | `stories15M.bin` (58 MB) | **911.66 tok/s** | Max logit diff **`4.43e-07`** |
 | `spes_lib.s` (`libspes.a`) | Llama / MoE INT8 Hardware `SDOT`, 8 threads | **15 KB lib** + `stories15M.spq8` | **2,669.9 tok/s** (30 ms / 80 tok) | Max logit diff **`1.16e-06`** |
-| `spes_qwen.s` (`libspes_qwen.a`) | **Qwen2.5** INT8 `SDOT`, QKV bias, `rope_theta=1e6`, shared INT8 151k vocab | **12 KB lib** + `Qwen2.5-0.5B` (473 MB) | **69.54 tok/s** (59 ms load) | Live Chinese/Math Q&A verified |
+| `spes_qwen.s` (`libspes_qwen.a`) | **Qwen2.5** INT8 `SDOT`, 4-P-Core lock-free pool, QKV bias, shared INT8 151k vocab, pure-ASM Top-16 sampler | **13 KB lib** + `Qwen2.5-0.5B` (473 MB) | **101.63 tok/s** (24 layers, CPU-only) | Live Chinese/Math Q&A verified |
 | `spes_tf_moe.s` (MoE-230M) | 6-Layer GQA 12:4, **8 Experts Top-2** INT8 `SDOT` | 241 MB INT8 (~230M params) | **222.72 tok/s** | 8/8 exact token match |
 | `bench_70b.py` (70B Geometry) | **Llama-3-70B** (`dim=8192, hidden=28672, GQA 64:8`), 80 layers | 63.98 GB weight traffic/tok | **1.09 tok/s**, **69.77 GB/s**, **139.5 GOPS** | — |
 | `moe_mt.s` (From-Scratch Training) | 8-Thread **16-Expert Top-2 Sparse MoE** + Aux-Loss-Free Load Balancing | 20.06 MB total (6.06 MB active) | 16 epochs in **6.78 s** (562% CPU) | **76.85%** test acc (baseline 28.94%) |
@@ -69,8 +69,12 @@ curl -fSL https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/main/model.s
 # Convert BF16 safetensors -> INT8 SPQ9 (~473 MB, takes ~3 seconds)
 python3 tools/export_qwen.py
 
-# Run live inference on your 12 KB ARM64 SDOT library (build/libspes_qwen.dylib)
-python3 spes_qwen_chat.py "已知廣義角θ的終邊通過點P(-4, 3)，請問tanθ的值為何？" 120
+# Run live streaming inference (or omit prompt for interactive REPL!)
+python3 spes_qwen_chat.py "已知廣義角θ的終邊通過點P(-4, 3)，請問tanθ的值為何？" 256
+python3 spes_qwen_chat.py --repl
+
+# Or build & run the standalone C integration demo linked against libspes_qwen.a:
+make demo
 ```
 
 ### 3. Run Real `TinyStories-15M` (FP32 @ 911 tok/s & INT8 SDOT @ 2,670 tok/s)

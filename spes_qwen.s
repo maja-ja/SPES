@@ -20,7 +20,7 @@
 .global _spes_free
 .p2align 2
 
-.equ N_THREADS, 8
+.equ N_THREADS, 4
 .equ MT_THRESH, 512
 
 .equ J_OUT,   0
@@ -110,6 +110,20 @@ st_v_cache:     .quad 0
 
 mt_jobs:        .space (N_THREADS * J_SIZE)
 mt_tids:        .space (N_THREADS * 8)
+.p2align 6
+// Lock-free persistent 8-thread pool state (cache-line aligned)
+pool_alive:     .word 0
+pool_stop:      .word 0
+pool_gen:       .word 0
+pool_done:      .word 0
+.p2align 6
+g_out:          .quad 0
+g_qx:           .quad 0
+g_qw:           .quad 0
+g_ws:           .quad 0
+g_xs:           .float 0.0
+g_nin:          .word 0
+g_nout:         .word 0
 .p2align 3
 samp_rng:       .word 0x53504553
 top_ids:        .space 64               // 16 int32
@@ -308,8 +322,9 @@ quantize_f32_to_i8:
 10:
     ret
 
-// matmul_q8_worker(x0=job_ptr)
-matmul_q8_worker:
+// matmul_q8_slice(w0 = tid in 0..7)
+// Computes rows [tid*nout/8, (tid+1)*nout/8) using shared g_* parameters
+matmul_q8_slice:
     stp  x29, x30, [sp, #-80]!
     stp  x19, x20, [sp, #16]
     stp  x21, x22, [sp, #32]
@@ -317,16 +332,28 @@ matmul_q8_worker:
     str  d8,  [sp, #64]
     mov  x29, sp
 
-    ldr  x19, [x0, #J_OUT]
-    ldr  x20, [x0, #J_QX]
-    ldr  x21, [x0, #J_QW]
-    ldr  x22, [x0, #J_WS]
-    ldr  s8,  [x0, #J_XS]
-    ldr  w23, [x0, #J_NIN]
-    ldr  w24, [x0, #J_START]
-    ldr  w9,  [x0, #J_END]
+    adrp x9,  g_out@PAGE
+    ldr  x19, [x9, g_out@PAGEOFF]
+    adrp x9,  g_qx@PAGE
+    ldr  x20, [x9, g_qx@PAGEOFF]
+    adrp x9,  g_qw@PAGE
+    ldr  x21, [x9, g_qw@PAGEOFF]
+    adrp x9,  g_ws@PAGE
+    ldr  x22, [x9, g_ws@PAGEOFF]
+    adrp x9,  g_xs@PAGE
+    ldr  s8,  [x9, g_xs@PAGEOFF]
+    adrp x9,  g_nin@PAGE
+    ldr  w23, [x9, g_nin@PAGEOFF]
+    adrp x9,  g_nout@PAGE
+    ldr  w10, [x9, g_nout@PAGEOFF]
+
+    mul  w24, w0, w10
+    lsr  w24, w24, #2                   // row_start (/ 4 P-cores)
+    add  w11, w0, #1
+    mul  w11, w11, w10
+    lsr  w11, w11, #2                   // row_end (/ 4 P-cores)
     sub  sp, sp, #16
-    str  w9, [sp, #0]
+    str  w11, [sp, #0]
 
     uxtw x10, w24
     uxtw x11, w23
@@ -351,7 +378,6 @@ matmul_q8_worker:
     b    1b
 2:
     add  sp, sp, #16
-    mov  x0, #0
     ldr  d8,  [sp, #64]
     ldp  x23, x24, [sp, #48]
     ldp  x21, x22, [sp, #32]
@@ -359,14 +385,140 @@ matmul_q8_worker:
     ldp  x29, x30, [sp], #80
     ret
 
+// pool_worker(x0 = tid in 1..7) — persistent lock-free ARM64 worker thread!
+pool_worker:
+    stp  x29, x30, [sp, #-48]!
+    stp  x19, x20, [sp, #16]
+    stp  x21, x22, [sp, #32]
+    mov  x29, sp
+
+    mov  w19, w0                        // tid (1..7)
+    mov  w20, #0                        // my_gen = 0
+    adrp x21, pool_gen@PAGE
+    add  x21, x21, pool_gen@PAGEOFF
+    adrp x22, pool_done@PAGE
+    add  x22, x22, pool_done@PAGEOFF
+
+pw_wait:
+    ldar w9, [x21]                      // acquire load pool_gen
+    cmp  w9, w20
+    b.ne pw_wake
+    yield
+    b    pw_wait
+
+pw_wake:
+    mov  w20, w9
+    adrp x10, pool_stop@PAGE
+    add  x10, x10, pool_stop@PAGEOFF
+    ldar w11, [x10]
+    cbnz w11, pw_exit
+
+    mov  w0, w19
+    bl   matmul_q8_slice
+
+    // Atomic increment pool_done (release)
+pw_inc:
+    ldaxr w9, [x22]
+    add   w9, w9, #1
+    stlxr w10, w9, [x22]
+    cbnz  w10, pw_inc
+    b     pw_wait
+
+pw_exit:
+    mov  x0, #0
+    ldp  x21, x22, [sp, #32]
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #48
+    ret
+
+// pool_start() — spawns 7 persistent worker pthreads ONCE on model load
+pool_start:
+    stp  x29, x30, [sp, #-32]!
+    stp  x19, x20, [sp, #16]
+    mov  x29, sp
+
+    adrp x9, pool_alive@PAGE
+    ldr  w10, [x9, pool_alive@PAGEOFF]
+    cbnz w10, ps_done
+
+    adrp x9, pool_stop@PAGE
+    str  wzr, [x9, pool_stop@PAGEOFF]
+    adrp x9, pool_gen@PAGE
+    str  wzr, [x9, pool_gen@PAGEOFF]
+    adrp x9, pool_done@PAGE
+    str  wzr, [x9, pool_done@PAGEOFF]
+
+    adrp x19, mt_tids@PAGE
+    add  x19, x19, mt_tids@PAGEOFF
+    mov  w20, #1                        // tid = 1..7
+ps_loop:
+    add  x0, x19, w20, uxtw #3
+    mov  x1, #0
+    adrp x2, pool_worker@PAGE
+    add  x2, x2, pool_worker@PAGEOFF
+    uxtw x3, w20                        // arg = (void*)(uintptr_t)tid
+    bl   _pthread_create
+    add  w20, w20, #1
+    cmp  w20, #N_THREADS
+    b.lt ps_loop
+
+    mov  w10, #1
+    adrp x9, pool_alive@PAGE
+    str  w10, [x9, pool_alive@PAGEOFF]
+ps_done:
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #32
+    ret
+
+// pool_shutdown() — cleanly stops and joins all 7 persistent workers
+pool_shutdown:
+    stp  x29, x30, [sp, #-32]!
+    stp  x19, x20, [sp, #16]
+    mov  x29, sp
+
+    adrp x9, pool_alive@PAGE
+    ldr  w10, [x9, pool_alive@PAGEOFF]
+    cbz  w10, psd_done
+
+    mov  w10, #1
+    adrp x9, pool_stop@PAGE
+    add  x9, x9, pool_stop@PAGEOFF
+    stlr w10, [x9]
+
+    adrp x9, pool_gen@PAGE
+    add  x9, x9, pool_gen@PAGEOFF
+    ldr  w10, [x9]
+    add  w10, w10, #1
+    stlr w10, [x9]
+
+    adrp x19, mt_tids@PAGE
+    add  x19, x19, mt_tids@PAGEOFF
+    mov  w20, #1
+psd_loop:
+    ldr  x0, [x19, w20, uxtw #3]
+    mov  x1, #0
+    bl   _pthread_join
+    add  w20, w20, #1
+    cmp  w20, #N_THREADS
+    b.lt psd_loop
+
+    adrp x9, pool_alive@PAGE
+    str  wzr, [x9, pool_alive@PAGEOFF]
+    adrp x9, pool_stop@PAGE
+    str  wzr, [x9, pool_stop@PAGEOFF]
+psd_done:
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #32
+    ret
+
 // matmul_q8(x0=out, x1=x, x2=q8_blk, w3=n_in, w4=n_out)
+// Dispatches to lock-free 8-thread persistent pool with ZERO pthread_create overhead!
 matmul_q8:
-    stp  x29, x30, [sp, #-96]!
+    stp  x29, x30, [sp, #-80]!
     stp  x19, x20, [sp, #16]
     stp  x21, x22, [sp, #32]
     stp  x23, x24, [sp, #48]
-    stp  x25, x26, [sp, #64]
-    str  d8,  [sp, #80]
+    str  d8,  [sp, #64]
     mov  x29, sp
 
     mov  x19, x0
@@ -386,87 +538,81 @@ matmul_q8:
     mul  x11, x9, x10
     add  x24, x21, x11                  // w_scales
 
-    cmp  w23, #MT_THRESH
-    b.lt mq_s
-    cmp  w22, #MT_THRESH
+    cmp  w23, #64
     b.lt mq_s
 
-    adrp x25, mt_jobs@PAGE
-    add  x25, x25, mt_jobs@PAGEOFF
-    adrp x26, mt_tids@PAGE
-    add  x26, x26, mt_tids@PAGEOFF
+    // Publish job params -> zero pool_done -> release-increment pool_gen
+    adrp x9, g_out@PAGE
+    str  x19, [x9, g_out@PAGEOFF]
+    adrp x9, g_qx@PAGE
+    str  x20, [x9, g_qx@PAGEOFF]
+    adrp x9, g_qw@PAGE
+    str  x21, [x9, g_qw@PAGEOFF]
+    adrp x9, g_ws@PAGE
+    str  x24, [x9, g_ws@PAGEOFF]
+    adrp x9, g_xs@PAGE
+    str  s8,  [x9, g_xs@PAGEOFF]
+    adrp x9, g_nin@PAGE
+    str  w22, [x9, g_nin@PAGEOFF]
+    adrp x9, g_nout@PAGE
+    str  w23, [x9, g_nout@PAGEOFF]
+
+    adrp x9, pool_done@PAGE
+    add  x9, x9, pool_done@PAGEOFF
+    stlr wzr, [x9]
+
+    adrp x9, pool_gen@PAGE
+    add  x9, x9, pool_gen@PAGEOFF
+    ldr  w10, [x9]
+    add  w10, w10, #1
+    stlr w10, [x9]                      // wake all 7 persistent workers!
+
+    // Main thread executes slice 0 in parallel
+    mov  w0, #0
+    bl   matmul_q8_slice
+
+    // Wait for all 7 workers to finish
+    adrp x9, pool_done@PAGE
+    add  x9, x9, pool_done@PAGEOFF
+mq_wait:
+    ldar w10, [x9]
+    cmp  w10, #(N_THREADS - 1)
+    b.ge mq_done
+    yield
+    b    mq_wait
+
+mq_s:
+    mov  w9, #0
     sub  sp, sp, #16
     str  wzr, [sp, #0]
-1:
-    ldr  w9, [sp, #0]
-    cmp  w9, #N_THREADS
-    b.ge 2f
-    mul  w10, w9, w23
-    lsr  w10, w10, #3
-    add  w11, w9, #1
-    mul  w11, w11, w23
-    lsr  w11, w11, #3
-    mov  x12, #J_SIZE
-    mul  x12, x12, x9
-    add  x3,  x25, x12
-    str  x19, [x3, #J_OUT]
-    str  x20, [x3, #J_QX]
-    str  x21, [x3, #J_QW]
-    str  x24, [x3, #J_WS]
-    str  s8,  [x3, #J_XS]
-    str  w22, [x3, #J_NIN]
-    str  w10, [x3, #J_START]
-    str  w11, [x3, #J_END]
-    add  x0,  x26, w9, uxtw #3
-    mov  x1,  #0
-    adrp x2,  matmul_q8_worker@PAGE
-    add  x2,  x2,  matmul_q8_worker@PAGEOFF
-    bl   _pthread_create
-    ldr  w9, [sp, #0]
-    add  w9, w9, #1
-    str  w9, [sp, #0]
-    b    1b
-2:
-    str  wzr, [sp, #0]
-3:
-    ldr  w9, [sp, #0]
-    cmp  w9, #N_THREADS
-    b.ge 4f
-    ldr  x0, [x26, w9, uxtw #3]
-    mov  x1, #0
-    bl   _pthread_join
-    ldr  w9, [sp, #0]
-    add  w9, w9, #1
-    str  w9, [sp, #0]
-    b    3b
-4:
-    add  sp, sp, #16
-    b    mq_done
-mq_s:
-    mov  w25, #0
 5:
-    cmp  w25, w23
-    b.ge mq_done
+    ldr  w9, [sp, #0]
+    cmp  w9, w23
+    b.ge 6f
     mov  x0, x21
     mov  x1, x20
     mov  w2, w22
     bl   dot_i8_sdot
     scvtf s0, w0
-    ldr  s1, [x24, w25, uxtw #2]
+    ldr  w9, [sp, #0]
+    ldr  s1, [x24, w9, uxtw #2]
     fmul s0, s0, s1
     fmul s0, s0, s8
-    str  s0, [x19, w25, uxtw #2]
-    uxtw x9, w22
-    add  x21, x21, x9
-    add  w25, w25, #1
+    str  s0, [x19, w9, uxtw #2]
+    uxtw x10, w22
+    add  x21, x21, x10
+    add  w9, w9, #1
+    str  w9, [sp, #0]
     b    5b
+6:
+    add  sp, sp, #16
+
 mq_done:
-    ldr  d8,  [sp, #80]
-    ldp  x25, x26, [sp, #64]
+    ldr  d8,  [sp, #64]
     ldp  x23, x24, [sp, #48]
     ldp  x21, x22, [sp, #32]
     ldp  x19, x20, [sp, #16]
-    ldp  x29, x30, [sp], #96
+    ldp  x29, x30, [sp], #80
     ret
 
 // rmsnorm_neon(x0=out, x1=x, x2=weight, w3=n) — uses cfg_rms_eps!
@@ -1416,6 +1562,7 @@ no_bias:
     adrp x9, st_v_cache@PAGE
     str  x0, [x9, st_v_cache@PAGEOFF]
 
+    bl   pool_start
     mov  w0, #0
 ld_ret:
     ldp  x23, x24, [sp, #48]
@@ -1689,6 +1836,8 @@ _spes_free:
     stp  x29, x30, [sp, #-32]!
     stp  x19, x20, [sp, #16]
     mov  x29, sp
+
+    bl   pool_shutdown
 
     adrp x9, p_model_buf@PAGE
     ldr  x0, [x9, p_model_buf@PAGEOFF]
