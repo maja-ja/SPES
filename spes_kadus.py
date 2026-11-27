@@ -57,8 +57,8 @@ def retrieve_formulas(question: str, formulas: list[dict], k: int = 3):
     return scored[:k]
 
 
-def ask_kadus(lib, tok, im_end, max_seq, formulas, question: str, max_new: int = 300,
-              rep_pen: float = 1.15, temp: float = 0.5):
+def ask_kadus(lib, tok, im_end, max_seq, formulas, question: str, max_new: int = 320,
+              rep_pen: float = 1.08, temp: float = 0.0):
     hits = retrieve_formulas(question, formulas, k=3)
     ctx_lines = []
     if hits:
