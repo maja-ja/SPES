@@ -1,4 +1,5 @@
 # Compiled native executables
+build/
 vm
 tone
 *.o

@@ -135,7 +135,7 @@ emit_wav_header:
     PUSH R9
     PUSH R10
 
-    LDI R1, 8820                ; 4410 samples * 2 bytes
+    LDI R1, 8820                ; 4410 samples * 2 bytes samples * 2 bytes
     MUL R9, R0, R1              ; R9  = Subchunk2Size (data_bytes)
     ADDI R10, R9, 36            ; R10 = ChunkSize (36 + data_bytes)
 
@@ -684,12 +684,19 @@ freq_table:
 ;   BB = Ch3 Bass    (0x00=rest, 0x01..0x31=C2..C6, 0xFF=hold)
 ;   DD = Drums/Flags (0x01=Kick, 0x02=Snare, 0x04=HiHat, 0x08=OpenHat, 0x10=Fade)
 ; ============================================================================
+
 song_order:
-    .word pat_a_intro           ; Section A (Intro groove)
-    .word pat_b                 ; Section B (Soaring bridge)
-    .word pat_a_full            ; Section A (Full driving finale)
-    .word pat_end               ; Triumphant A-minor cadence & fade
+    .word pat_a_intro
+    .word pat_b
+    .word pat_a_full
+    .word pat_end
     .word 0                     ; End of song
+
+pat_loop:
+    .word 0xFFFFFFFF  ; End of pattern
+
+pat_done:
+    .word 0xFFFFFFFF  ; End of pattern
 
 pat_a_intro:
     ; --- Bar 1 ---
