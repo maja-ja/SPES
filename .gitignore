@@ -13,5 +13,6 @@ __pycache__/
 *.pyc
 *.pt
 
-# Generated audio renders
+# Generated binary datasets & audio renders
+data/*.bin
 *.wav

@@ -1,0 +1,12 @@
+0	causal_chain	61
+1	chronology_rule	28
+2	evidence_rule	139
+3	formula	1325
+4	grammar_rule	441
+5	institution_rule	163
+6	interpretation_rule	353
+7	law	1049
+8	mechanism	451
+9	spatial_rule	131
+10	system_relation	154
+11	theorem	369
