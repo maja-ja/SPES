@@ -26,8 +26,12 @@ int spes_forward(int token, int pos, float *out_logits);
  * Returns number of tokens written. */
 int spes_generate(const int *prompt, int n_prompt, int steps, int *out_tokens);
 
-/* Query loaded model vocab size (0 if no model loaded). */
+/* Query loaded model vocab size / max sequence length (0 if no model loaded). */
 int spes_vocab_size(void);
+int spes_seq_len(void);
+
+/* Pure ARM64 Top-16 + Temperature + Repetition Penalty sampler on last forward logits. */
+int spes_sample(const int *recent, int n_recent, float rep_pen, float temp);
 
 /* Free all allocated model weights and runtime buffers. */
 void spes_free(void);

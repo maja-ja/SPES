@@ -15,6 +15,8 @@
 .global _spes_forward
 .global _spes_generate
 .global _spes_vocab_size
+.global _spes_seq_len
+.global _spes_sample
 .global _spes_free
 .p2align 2
 
@@ -40,6 +42,8 @@ const_q_eps:   .float 1.0e-5
 const_one:     .float 1.0
 const_127:     .float 127.0
 const_inv_127: .float 0.0078740157
+const_neg_inf: .float -1.0e30
+const_inv_24:  .float 5.9604645e-8
 
 .section __TEXT,__cstring
 str_mode:      .asciz "rb"
@@ -106,6 +110,10 @@ st_v_cache:     .quad 0
 
 mt_jobs:        .space (N_THREADS * J_SIZE)
 mt_tids:        .space (N_THREADS * 8)
+.p2align 3
+samp_rng:       .word 0x53504553
+top_ids:        .space 64               // 16 int32
+top_vals:       .space 64               // 16 float32
 
 // ----------------------------------------------------------------------------
 // Code
@@ -664,6 +672,12 @@ qwen_forward:
 
     mov  w19, w0                        // token
     mov  w20, w1                        // pos
+    // Bounds guard: clamp pos < cfg_seq_len to prevent KV cache overflow
+    adrp x9, cfg_seq_len@PAGE
+    ldr  w10, [x9, cfg_seq_len@PAGEOFF]
+    sub  w10, w10, #1
+    cmp  w20, w10
+    csel w20, w10, w20, gt
     adrp x9, cfg_dim@PAGE
     ldr  w21, [x9, cfg_dim@PAGEOFF]     // dim
     adrp x9, cfg_hidden@PAGE
@@ -1512,6 +1526,163 @@ _spes_generate:
 _spes_vocab_size:
     adrp x9, cfg_vocab@PAGE
     ldr  w0, [x9, cfg_vocab@PAGEOFF]
+    ret
+
+_spes_seq_len:
+    adrp x9, cfg_seq_len@PAGE
+    ldr  w0, [x9, cfg_seq_len@PAGEOFF]
+    ret
+
+// int spes_sample(const int *recent, int n_recent, float rep_pen, float temp)
+// Pure ARM64 Top-16 + Temperature + Repetition Penalty sampler on st_logits!
+_spes_sample:
+    stp  x29, x30, [sp, #-80]!
+    stp  x19, x20, [sp, #16]
+    stp  x21, x22, [sp, #32]
+    stp  x23, x24, [sp, #48]
+    stp  d8,  d9,  [sp, #64]
+    mov  x29, sp
+
+    mov  x19, x0                        // recent ptr
+    mov  w20, w1                        // n_recent
+    fmov s8,  s0                        // rep_pen
+    fmov s9,  s1                        // temp
+
+    adrp x9, st_logits@PAGE
+    ldr  x21, [x9, st_logits@PAGEOFF]   // logits
+    adrp x9, cfg_vocab@PAGE
+    ldr  w22, [x9, cfg_vocab@PAGEOFF]   // vocab
+
+    // 1. Apply repetition penalty to recent tokens
+    cbz  x19, rep_done
+    fmov s2, wzr                        // 0.0
+    mov  w9, #0
+rep_loop:
+    cmp  w9, w20
+    b.ge rep_done
+    ldr  w10, [x19, w9, uxtw #2]
+    cmp  w10, #0
+    b.lt rep_nx
+    cmp  w10, w22
+    b.ge rep_nx
+    ldr  s0, [x21, w10, uxtw #2]
+    fcmp s0, s2
+    b.le rep_neg
+    fdiv s0, s0, s8
+    b    rep_st
+rep_neg:
+    fmul s0, s0, s8
+rep_st:
+    str  s0, [x21, w10, uxtw #2]
+rep_nx:
+    add  w9, w9, #1
+    b    rep_loop
+rep_done:
+
+    // 2. Init Top-16 arrays with -inf
+    adrp x23, top_ids@PAGE
+    add  x23, x23, top_ids@PAGEOFF
+    adrp x24, top_vals@PAGE
+    add  x24, x24, top_vals@PAGEOFF
+    adrp x9,  const_neg_inf@PAGE
+    ldr  s0,  [x9, const_neg_inf@PAGEOFF]
+    mov  w9, #0
+1:
+    str  wzr, [x23, w9, uxtw #2]
+    str  s0,  [x24, w9, uxtw #2]
+    add  w9, w9, #1
+    cmp  w9, #16
+    b.lt 1b
+
+    // 3. Scan vocab for Top-16 (insertion into sorted 16-slot array; 99.9% reject on slot 15!)
+    mov  w9, #0
+scan_loop:
+    cmp  w9, w22
+    b.ge scan_done
+    ldr  s0, [x21, w9, uxtw #2]
+    ldr  s1, [x24, #60]                 // top_vals[15] (smallest of top-16)
+    fcmp s0, s1
+    b.le scan_nx
+
+    // Insert (w9, s0) into sorted descending top_vals[0..15]
+    mov  w10, #15
+ins_loop:
+    cbz  w10, ins_put
+    sub  w11, w10, #1
+    ldr  s2, [x24, w11, uxtw #2]
+    fcmp s0, s2
+    b.le ins_put
+    ldr  w12, [x23, w11, uxtw #2]
+    str  s2,  [x24, w10, uxtw #2]
+    str  w12, [x23, w10, uxtw #2]
+    mov  w10, w11
+    b    ins_loop
+ins_put:
+    str  s0, [x24, w10, uxtw #2]
+    str  w9, [x23, w10, uxtw #2]
+
+scan_nx:
+    add  w9, w9, #1
+    b    scan_loop
+scan_done:
+
+    // 4. Temperature-scaled Softmax over top_vals[0..15]
+    adrp x9, const_q_eps@PAGE
+    ldr  s0, [x9, const_q_eps@PAGEOFF]
+    fcmp s9, s0
+    b.gt do_temp
+    ldr  w0, [x23, #0]                  // greedy if temp <= 0
+    b    samp_ret
+
+do_temp:
+    ldr  s8, [x24, #0]                  // max logit (already sorted!)
+    mov  w9, #0
+2:
+    ldr  s0, [x24, w9, uxtw #2]
+    fsub s0, s0, s8
+    fdiv s0, s0, s9                     // (v - max) / temp
+    str  s0, [x24, w9, uxtw #2]
+    add  w9, w9, #1
+    cmp  w9, #16
+    b.lt 2b
+
+    mov  x0, x24
+    mov  w1, #16
+    bl   softmax
+
+    // 5. Xorshift32 uniform r in [0, 1) and categorical draw
+    adrp x9, samp_rng@PAGE
+    add  x9, x9, samp_rng@PAGEOFF
+    ldr  w10, [x9]
+    eor  w10, w10, w10, lsl #13
+    eor  w10, w10, w10, lsr #17
+    eor  w10, w10, w10, lsl #5
+    str  w10, [x9]
+    lsr  w10, w10, #8
+    ucvtf s0, w10
+    adrp x11, const_inv_24@PAGE
+    ldr  s1, [x11, const_inv_24@PAGEOFF]
+    fmul s0, s0, s1                     // r in [0, 1)
+
+    fmov s1, wzr                        // cdf = 0
+    mov  w9, #0
+3:
+    ldr  s2, [x24, w9, uxtw #2]
+    fadd s1, s1, s2
+    fcmp s0, s1
+    b.lt 4f
+    add  w9, w9, #1
+    cmp  w9, #15
+    b.lt 3b
+4:
+    ldr  w0, [x23, w9, uxtw #2]
+
+samp_ret:
+    ldp  d8,  d9,  [sp, #64]
+    ldp  x23, x24, [sp, #48]
+    ldp  x21, x22, [sp, #32]
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #80
     ret
 
 _spes_free:

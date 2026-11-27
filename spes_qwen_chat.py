@@ -123,8 +123,12 @@ class QwenBPE:
 
 
 def main():
-    prompt = sys.argv[1] if len(sys.argv) > 1 else "用繁體中文兩句話解釋什麼是催化劑？"
-    max_new = int(sys.argv[2]) if len(sys.argv) > 2 else 80
+    args = [a for a in sys.argv[1:] if a != "--greedy"]
+    greedy = "--greedy" in sys.argv[1:]
+    prompt = args[0] if len(args) > 0 else "用繁體中文兩句話解釋什麼是催化劑？"
+    max_new = int(args[1]) if len(args) > 1 else 256
+    temp = 0.0 if greedy else 0.7
+    rep_pen = 1.0 if greedy else 1.18
 
     tok = QwenBPE(TOK_PATH)
     im_end = tok.added["<|im_end|>"]
@@ -133,38 +137,64 @@ def main():
     lib = ctypes.CDLL(LIB_PATH)
     lib.spes_load.argtypes = [ctypes.c_char_p]
     lib.spes_load.restype = ctypes.c_int
+    lib.spes_seq_len.restype = ctypes.c_int
     lib.spes_forward.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
     lib.spes_forward.restype = ctypes.c_int
+    lib.spes_sample.argtypes = [
+        ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_float, ctypes.c_float
+    ]
+    lib.spes_sample.restype = ctypes.c_int
     lib.spes_reset_kv.argtypes = []
     lib.spes_free.argtypes = []
 
     t0 = time.perf_counter()
     rc = lib.spes_load(SPQ9_PATH.encode("utf-8"))
     assert rc == 0, f"spes_load failed: {rc}"
-    print(f"=== SPES-Qwen (12KB Pure ARM64 SDOT Library) ===")
+    max_seq = lib.spes_seq_len()
+    print(f"=== SPES-Qwen (Pure ARM64 SDOT + ARM64 Top-16 Sampler | seq_len={max_seq}) ===")
     print(f"Loaded Qwen2.5-0.5B INT8 in {(time.perf_counter()-t0)*1000:.0f} ms | Prompt tokens: {len(prompt_ids)}")
     print(f"User: {prompt}\nSPES-Qwen: ", end="", flush=True)
 
     # Prefill prompt
     t_gen = time.perf_counter()
-    next_tok = 0
     for pos, tid in enumerate(prompt_ids):
-        next_tok = lib.spes_forward(tid, pos, None)
+        if pos >= max_seq - 1:
+            break
+        lib.spes_forward(tid, pos, None)
 
-    # Autoregressive decode
     gen_ids = []
     pos = len(prompt_ids)
+    printed_len = 0
     for _ in range(max_new):
+        if pos >= max_seq:
+            break
+        recent = gen_ids[-64:]
+        if recent:
+            c_rec = (ctypes.c_int * len(recent))(*recent)
+            next_tok = lib.spes_sample(c_rec, len(recent), ctypes.c_float(rep_pen), ctypes.c_float(temp))
+        else:
+            next_tok = lib.spes_sample(None, 0, ctypes.c_float(rep_pen), ctypes.c_float(temp))
+
         if next_tok == im_end:
             break
         gen_ids.append(next_tok)
-        next_tok = lib.spes_forward(next_tok, pos, None)
+        # Incremental UTF-8 safe streaming print
+        full_txt = tok.decode(gen_ids)
+        if not full_txt.endswith("\ufffd") and len(full_txt) > printed_len:
+            print(full_txt[printed_len:], end="", flush=True)
+            printed_len = len(full_txt)
+
+        if pos < max_seq - 1:
+            lib.spes_forward(next_tok, pos, None)
         pos += 1
+
+    full_txt = tok.decode(gen_ids)
+    if len(full_txt) > printed_len:
+        print(full_txt[printed_len:], end="", flush=True)
 
     dt = time.perf_counter() - t_gen
     total_toks = len(prompt_ids) + len(gen_ids)
-    print(tok.decode(gen_ids))
-    print(f"\n[Perf: {len(gen_ids)} new tokens ({total_toks} total) in {dt:.2f} s -> {total_toks/dt:.2f} tok/s]")
+    print(f"\n\n[Perf: {len(gen_ids)} new tokens ({total_toks} total) in {dt:.2f} s -> {total_toks/dt:.2f} tok/s]")
     lib.spes_free()
 
 
