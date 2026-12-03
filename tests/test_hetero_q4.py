@@ -1,0 +1,145 @@
+"""Numerical equivalence and C ABI tests for libspes_hetero_q4.dylib vs libspes_q4.dylib."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import unittest
+from pathlib import Path
+
+SPES_ROOT = Path(__file__).resolve().parent.parent
+HETERO_LIB = SPES_ROOT / "build" / "libspes_hetero_q4.dylib"
+CPU_LIB = SPES_ROOT / "build" / "libspes_q4.dylib"
+
+
+def _find_test_spq4() -> Path | None:
+    candidates: list[Path] = []
+    env_model = os.environ.get("SPES_TEST_SPQ4", "").strip()
+    if env_model:
+        candidates.append(Path(env_model))
+    candidates.extend(
+        [
+            SPES_ROOT.parent / "SPES_models" / "qwen15" / "qwen15.spq4",
+            SPES_ROOT / "data" / "llama32_3b" / "llama32_3b.spq4",
+            SPES_ROOT / "data" / "llama31_8b" / "llama31_8b.spq4",
+        ]
+    )
+    for path in candidates:
+        try:
+            if path.is_file():
+                return path
+        except PermissionError:
+            continue
+    return None
+
+
+TEST_SPQ4 = _find_test_spq4()
+
+
+def _bind_q4_lib(path: Path) -> ctypes.CDLL:
+    lib = ctypes.CDLL(str(path))
+    lib.spes_load.argtypes = [ctypes.c_char_p]
+    lib.spes_load.restype = ctypes.c_int
+    lib.spes_reset_kv.argtypes = []
+    lib.spes_vocab_size.restype = ctypes.c_int
+    lib.spes_seq_len.restype = ctypes.c_int
+    lib.spes_forward.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
+    lib.spes_forward.restype = ctypes.c_int
+    lib.spes_forward_kv.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.spes_forward_kv.restype = ctypes.c_int
+    lib.spes_sample.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_float, ctypes.c_float]
+    lib.spes_sample.restype = ctypes.c_int
+    lib.spes_free.argtypes = []
+    return lib
+
+
+class TestHeteroQ4Engine(unittest.TestCase):
+    def test_hetero_symbols_and_split_control(self) -> None:
+        self.assertTrue(HETERO_LIB.is_file(), f"Missing compiled library: {HETERO_LIB}")
+        lib = _bind_q4_lib(HETERO_LIB)
+        lib.spes_hetero_gpu_available.restype = ctypes.c_int
+        lib.spes_hetero_gpu_pct.restype = ctypes.c_int
+        lib.spes_hetero_set_gpu_pct.argtypes = [ctypes.c_int]
+        lib.spes_hetero_device_name.restype = ctypes.c_char_p
+
+        gpu_avail = lib.spes_hetero_gpu_available()
+        self.assertIn(gpu_avail, (0, 1))
+        name = lib.spes_hetero_device_name().decode("utf-8")
+        self.assertTrue(len(name) > 0)
+
+        prev_pct = lib.spes_hetero_gpu_pct()
+        lib.spes_hetero_set_gpu_pct(60)
+        self.assertEqual(lib.spes_hetero_gpu_pct(), 60)
+        lib.spes_hetero_set_gpu_pct(150)
+        self.assertEqual(lib.spes_hetero_gpu_pct(), 100)
+        lib.spes_hetero_set_gpu_pct(-10)
+        self.assertEqual(lib.spes_hetero_gpu_pct(), 0)
+        lib.spes_hetero_set_gpu_pct(prev_pct)
+
+    @unittest.skipUnless(TEST_SPQ4 is not None, "Requires a .spq4 weight file on disk")
+    def test_logits_and_tokens_match_pure_asm_baseline(self) -> None:
+        assert TEST_SPQ4 is not None
+        cpu = _bind_q4_lib(CPU_LIB)
+        het = _bind_q4_lib(HETERO_LIB)
+        het.spes_hetero_gpu_available.restype = ctypes.c_int
+        het.spes_hetero_set_gpu_pct.argtypes = [ctypes.c_int]
+        het.spes_hetero_gpu_pct.restype = ctypes.c_int
+
+        self.assertEqual(cpu.spes_load(str(TEST_SPQ4).encode("utf-8")), 0)
+        self.assertEqual(het.spes_load(str(TEST_SPQ4).encode("utf-8")), 0)
+        try:
+            vocab = cpu.spes_vocab_size()
+            self.assertEqual(het.spes_vocab_size(), vocab)
+            self.assertEqual(het.spes_seq_len(), cpu.spes_seq_len())
+
+            cpu_logits = (ctypes.c_float * vocab)()
+            het_logits = (ctypes.c_float * vocab)()
+
+            # Use safe in-range token IDs valid for both Qwen (151936) and Llama (128256)
+            prompt_tokens = [1, 23, 456, 789, 1024, 2048, 3072, 4096]
+            # 1. Single-token pos=0 check: strict numerical match (< 1e-3)
+            cpu_pos0 = cpu.spes_forward(prompt_tokens[0], 0, cpu_logits)
+            prev_pct = het.spes_hetero_gpu_pct()
+            test_pcts = [0, 55, 100] if het.spes_hetero_gpu_available() else [0]
+            try:
+                for pct in test_pcts:
+                    het.spes_hetero_set_gpu_pct(pct)
+                    het.spes_reset_kv()
+                    het_pos0 = het.spes_forward(prompt_tokens[0], 0, het_logits)
+                    self.assertEqual(het_pos0, cpu_pos0, f"pos=0 token mismatch at gpu_pct={pct}")
+                    pos0_diff = max(abs(cpu_logits[i] - het_logits[i]) for i in range(0, vocab, 17))
+                    self.assertLess(pos0_diff, 1.0e-3, f"pos=0 logit drift {pos0_diff} at gpu_pct={pct}")
+
+                # 2. Multi-token prefill + decode check: exact argmax match & high cosine similarity
+                cpu.spes_reset_kv()
+                for pos, tok in enumerate(prompt_tokens[:-1]):
+                    self.assertEqual(cpu.spes_forward_kv(tok, pos), 0)
+                last_pos = len(prompt_tokens) - 1
+                cpu_next = cpu.spes_forward(prompt_tokens[-1], last_pos, cpu_logits)
+                cpu_tok2 = cpu.spes_forward(cpu_next, last_pos + 1, None)
+
+                for pct in test_pcts:
+                    het.spes_hetero_set_gpu_pct(pct)
+                    het.spes_reset_kv()
+                    for pos, tok in enumerate(prompt_tokens[:-1]):
+                        self.assertEqual(het.spes_forward_kv(tok, pos), 0)
+                    het_next = het.spes_forward(prompt_tokens[-1], last_pos, het_logits)
+                    self.assertEqual(het_next, cpu_next, f"Mismatch at gpu_pct={pct}")
+
+                    dot = sum(cpu_logits[i] * het_logits[i] for i in range(0, vocab, 17))
+                    nc = sum(cpu_logits[i] * cpu_logits[i] for i in range(0, vocab, 17)) ** 0.5
+                    nh = sum(het_logits[i] * het_logits[i] for i in range(0, vocab, 17)) ** 0.5
+                    cos_sim = dot / max(1e-12, nc * nh)
+                    self.assertGreater(cos_sim, 0.995, f"Cosine similarity {cos_sim} at gpu_pct={pct}")
+
+                    het_tok2 = het.spes_forward(het_next, last_pos + 1, None)
+                    self.assertEqual(het_tok2, cpu_tok2, f"Step-2 mismatch at gpu_pct={pct}")
+            finally:
+                het.spes_hetero_set_gpu_pct(prev_pct)
+        finally:
+            cpu.spes_free()
+            het.spes_free()
+
+
+if __name__ == "__main__":
+    unittest.main()

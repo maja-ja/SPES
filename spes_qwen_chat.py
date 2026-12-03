@@ -20,12 +20,13 @@ import time
 import argparse
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+LIB_HETERO_Q4_PATH = os.path.join(ROOT_DIR, "build", "libspes_hetero_q4.dylib")
 LIB_Q4_PATH = os.path.join(ROOT_DIR, "build", "libspes_q4.dylib")
 LIB_Q8_PATH = os.path.join(ROOT_DIR, "build", "libspes_qwen.dylib")
 DEFAULT_TOK_PATH = os.path.join(ROOT_DIR, "data", "qwen05", "tokenizer.json")
 
 
-def resolve_spes_model(model_arg: str | None = None) -> tuple[str, str, str, str]:
+def resolve_spes_model(model_arg: str | None = None, cpu_only: bool = False) -> tuple[str, str, str, str]:
     """Return (lib_path, model_path, tok_path, label) for --model or best local model."""
     data_dir = os.path.join(ROOT_DIR, "data")
     candidates: list[str] = []
@@ -67,7 +68,11 @@ def resolve_spes_model(model_arg: str | None = None) -> tuple[str, str, str, str
         chosen = os.path.join(data_dir, "qwen05", "qwen05.spq9")
 
     is_q4 = chosen.endswith(".spq4")
-    lib_path = LIB_Q4_PATH if is_q4 else LIB_Q8_PATH
+    if is_q4:
+        use_hetero = (not cpu_only) and os.path.isfile(LIB_HETERO_Q4_PATH)
+        lib_path = LIB_HETERO_Q4_PATH if use_hetero else LIB_Q4_PATH
+    else:
+        lib_path = LIB_Q8_PATH
     sibling_tok = os.path.join(os.path.dirname(chosen), "tokenizer.json")
     tok_path = sibling_tok if os.path.exists(sibling_tok) else DEFAULT_TOK_PATH
     fmt_tag = "4-bit Q4_0" if is_q4 else "INT8"
@@ -248,6 +253,8 @@ def main():
     parser.add_argument("prompt", nargs="?", help="User prompt (omit for --repl)")
     parser.add_argument("max_new", nargs="?", type=int, default=256, help="Max new tokens")
     parser.add_argument("--model", help="Model name or .spq4/.spq9 path (default: auto-detect best)")
+    parser.add_argument("--cpu-only", action="store_true", help="Force pure ARM64 CPU libspes_q4.dylib")
+    parser.add_argument("--gpu-pct", type=int, default=None, help="Override Metal GPU row split percentage (0..100)")
     parser.add_argument("--greedy", action="store_true", help="Use greedy decoding (temp=0)")
     parser.add_argument("--repl", action="store_true", help="Interactive REPL mode")
     args = parser.parse_args()
@@ -256,7 +263,7 @@ def main():
     temp = 0.0 if args.greedy else 0.7
     rep_pen = 1.0 if args.greedy else 1.18
 
-    lib_path, model_path, tok_path, label = resolve_spes_model(args.model)
+    lib_path, model_path, tok_path, label = resolve_spes_model(args.model, cpu_only=args.cpu_only)
     tok = QwenBPE(tok_path)
     im_end = tok.chat_eos_id()
 
@@ -276,11 +283,24 @@ def main():
     lib.spes_reset_kv.argtypes = []
     lib.spes_free.argtypes = []
 
+    backend_desc = "Pure ARM64 SDOT + 4-P-Core Lock-Free Pool"
+    if hasattr(lib, "spes_hetero_device_name"):
+        lib.spes_hetero_gpu_available.restype = ctypes.c_int
+        lib.spes_hetero_gpu_pct.restype = ctypes.c_int
+        lib.spes_hetero_set_gpu_pct.argtypes = [ctypes.c_int]
+        lib.spes_hetero_device_name.restype = ctypes.c_char_p
+        if args.gpu_pct is not None:
+            lib.spes_hetero_set_gpu_pct(args.gpu_pct)
+        dev_name = lib.spes_hetero_device_name().decode("utf-8", errors="replace")
+        gpu_avail = lib.spes_hetero_gpu_available()
+        gpu_pct = lib.spes_hetero_gpu_pct()
+        backend_desc = f"{dev_name} (gpu_avail={gpu_avail}, gpu_pct={gpu_pct}%)"
+
     t0 = time.perf_counter()
     rc = lib.spes_load(model_path.encode("utf-8"))
     assert rc == 0, f"spes_load failed ({rc}): {model_path}"
     max_seq = lib.spes_seq_len()
-    print(f"=== SPES-1 (Pure ARM64 SDOT + 4-P-Core Lock-Free Pool | seq_len={max_seq}) ===")
+    print(f"=== SPES-1 ({backend_desc} | seq_len={max_seq}) ===")
     print(f"Loaded {label} in {(time.perf_counter()-t0)*1000:.0f} ms")
 
     if repl:

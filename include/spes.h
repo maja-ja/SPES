@@ -79,6 +79,12 @@ int spes_moe_train_file(const char *dataset_path, const char *out_spmoe_path, in
 /* Free all Sparse MoE weights and contexts. */
 void spes_moe_free(void);
 
+/* --- Heterogeneous Metal GPU + ARM64 CPU Co-Execution Diagnostics --- */
+int spes_hetero_gpu_available(void);
+int spes_hetero_gpu_pct(void);
+void spes_hetero_set_gpu_pct(int pct);
+const char *spes_hetero_device_name(void);
+
 #ifdef __cplusplus
 }
 #endif

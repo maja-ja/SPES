@@ -2,7 +2,7 @@ AS = clang
 
 .PHONY: all run test demo pipe chat run-nn run-interp run-mb run-moe clean
 
-all: build/nn build/interpreter build/interpreter_mb build/moe_mt build/spes_tf build/spes_tf_moe build/libspes.a build/libspes.dylib build/libspes_qwen.a build/libspes_qwen.dylib build/libspes_q4.a build/libspes_q4.dylib build/libspes_moe.a build/libspes_moe.dylib
+all: build/nn build/interpreter build/interpreter_mb build/moe_mt build/spes_tf build/spes_tf_moe build/libspes.a build/libspes.dylib build/libspes_qwen.a build/libspes_qwen.dylib build/libspes_q4.a build/libspes_q4.dylib build/libspes_hetero_q4.a build/libspes_hetero_q4.dylib build/libspes_moe.a build/libspes_moe.dylib
 
 build/nn: nn.s
 	@mkdir -p build
@@ -67,6 +67,16 @@ build/libspes_q4.a: build/libspes_q4.o
 
 build/libspes_q4.dylib: build/libspes_q4.o
 	$(AS) -arch arm64 -dynamiclib -lpthread build/libspes_q4.o -o build/libspes_q4.dylib
+
+build/libspes_hetero_q4.o: spes_hetero_q4.m include/spes.h
+	@mkdir -p build
+	$(AS) -O3 -Wall -Wextra -arch arm64 -march=armv8.2-a+dotprod -c spes_hetero_q4.m -o build/libspes_hetero_q4.o
+
+build/libspes_hetero_q4.a: build/libspes_hetero_q4.o
+	ar rcs build/libspes_hetero_q4.a build/libspes_hetero_q4.o
+
+build/libspes_hetero_q4.dylib: build/libspes_hetero_q4.o
+	$(AS) -arch arm64 -dynamiclib -framework Metal -framework Foundation -lpthread build/libspes_hetero_q4.o -o build/libspes_hetero_q4.dylib
 
 run-nn: build/nn
 	./build/nn
