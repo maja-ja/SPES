@@ -56,8 +56,24 @@ int spes_moe_infer(const float *x, float *out_probs, int *out_e1, int *out_e2);
 int spes_moe_in_dim(void);
 int spes_moe_n_classes(void);
 int spes_moe_n_experts(void);
+int spes_moe_n_tags(void);
+int spes_moe_embed_dim(void);
+int spes_moe_version(void);
 
-/* Train a Sparse MoE model from a binary dataset and save best checkpoint to `out_spmoe_path`. */
+/* Stage A2 Multi-Head + 128-dim Retrieval Inference (.spmoe v2).
+ * Returns 0 on success, -1 on error. Any output pointer may be NULL. */
+int spes_moe_infer_v2(
+    const float *x,
+    float *out_risk_probs,
+    float *out_tag_probs,
+    float *out_embed,
+    int *out_risk_cls,
+    int *out_tag_cls,
+    int *out_e1,
+    int *out_e2
+);
+
+/* Train a Sparse MoE model from a binary dataset (.bin v1 or .spbin2 v2) and save best checkpoint. */
 int spes_moe_train_file(const char *dataset_path, const char *out_spmoe_path, int epochs, float *out_best_acc);
 
 /* Free all Sparse MoE weights and contexts. */
