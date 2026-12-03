@@ -80,6 +80,28 @@ int spes_moe_infer_v2(
 /* Train a Sparse MoE model from a binary dataset (.bin v1 or .spbin2 v2) and save best checkpoint. */
 int spes_moe_train_file(const char *dataset_path, const char *out_spmoe_path, int epochs, float *out_best_acc);
 
+/* Phase H2: Batched Sparse MoE Inference (Zero-Copy Metal GPU + ARM64 NEON CPU). */
+int spes_moe_infer_batch(
+    const float *x_batch,
+    int n_samples,
+    float *out_probs,
+    int *out_preds,
+    int *out_e1,
+    int *out_e2
+);
+
+int spes_moe_infer_v2_batch(
+    const float *x_batch,
+    int n_samples,
+    float *out_risk_probs,
+    float *out_tag_probs,
+    float *out_embed,
+    int *out_risk_cls,
+    int *out_tag_cls,
+    int *out_e1,
+    int *out_e2
+);
+
 /* Free all Sparse MoE weights and contexts. */
 void spes_moe_free(void);
 
@@ -88,6 +110,11 @@ int spes_hetero_gpu_available(void);
 int spes_hetero_gpu_pct(void);
 void spes_hetero_set_gpu_pct(int pct);
 const char *spes_hetero_device_name(void);
+
+int spes_moe_hetero_gpu_available(void);
+int spes_moe_hetero_gpu_pct(void);
+void spes_moe_hetero_set_gpu_pct(int pct);
+const char *spes_moe_hetero_device_name(void);
 
 #ifdef __cplusplus
 }
