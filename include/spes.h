@@ -39,6 +39,30 @@ int spes_sample(const int *recent, int n_recent, float rep_pen, float temp);
 /* Free all allocated model weights and runtime buffers. */
 void spes_free(void);
 
+/* --- Stage A0: Lightweight Owned Sparse MoE Router (.spmoe) --- */
+
+/* Load a .spmoe weight file (zero external dependencies). Returns 0 on success. */
+int spes_moe_load(const char *model_path);
+
+/* Save the active in-memory Sparse MoE model to a .spmoe file. Returns 0 on success. */
+int spes_moe_save(const char *model_path);
+
+/* Run 1 forward pass on feature vector `x[0..spes_moe_in_dim()-1]`.
+ * Returns predicted class index (>= 0) or -1 on error.
+ * Optional outputs (`out_probs[spes_moe_n_classes()]`, `out_e1`, `out_e2`) may be NULL. */
+int spes_moe_infer(const float *x, float *out_probs, int *out_e1, int *out_e2);
+
+/* Query loaded Sparse MoE dimensions (0 if no model loaded). */
+int spes_moe_in_dim(void);
+int spes_moe_n_classes(void);
+int spes_moe_n_experts(void);
+
+/* Train a Sparse MoE model from a binary dataset and save best checkpoint to `out_spmoe_path`. */
+int spes_moe_train_file(const char *dataset_path, const char *out_spmoe_path, int epochs, float *out_best_acc);
+
+/* Free all Sparse MoE weights and contexts. */
+void spes_moe_free(void);
+
 #ifdef __cplusplus
 }
 #endif

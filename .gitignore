@@ -1,21 +1,26 @@
-# Compiled native executables
+# Compiled native executables & libraries
 build/
 vm
 tone
 *.o
+*.a
+*.dylib
 
 # macOS system files
 .DS_Store
 
-# Python virtualenv & model checkpoints
+# Python virtualenv & caches
 .venv/
 __pycache__/
 *.pyc
 *.pt
 
-# Generated binary datasets, model caches & audio renders
-data/*.bin
-data/*.spq8
-data/*.spq4
+# Model weights, binary datasets & audio renders
+*.safetensors
+*.bin
+*.spq4
+*.spq8
+*.spq9
+*.spmoe
 data/qwen*/
 *.wav

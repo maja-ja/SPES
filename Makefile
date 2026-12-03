@@ -2,7 +2,7 @@ AS = clang
 
 .PHONY: all run test demo pipe chat run-nn run-interp run-mb run-moe clean
 
-all: build/nn build/interpreter build/interpreter_mb build/moe_mt build/spes_tf build/spes_tf_moe build/libspes.a build/libspes.dylib build/libspes_qwen.a build/libspes_qwen.dylib build/libspes_q4.a build/libspes_q4.dylib
+all: build/nn build/interpreter build/interpreter_mb build/moe_mt build/spes_tf build/spes_tf_moe build/libspes.a build/libspes.dylib build/libspes_qwen.a build/libspes_qwen.dylib build/libspes_q4.a build/libspes_q4.dylib build/libspes_moe.a build/libspes_moe.dylib
 
 build/nn: nn.s
 	@mkdir -p build
@@ -16,9 +16,19 @@ build/interpreter_mb: interpreter_mb.s
 	@mkdir -p build
 	$(AS) -arch arm64 interpreter_mb.s -o build/interpreter_mb
 
-build/moe_mt: moe_mt.s
+build/libspes_moe.o: spes_moe.s
 	@mkdir -p build
-	$(AS) -arch arm64 -lpthread moe_mt.s -o build/moe_mt
+	$(AS) -arch arm64 -c spes_moe.s -o build/libspes_moe.o
+
+build/libspes_moe.a: build/libspes_moe.o
+	ar rcs build/libspes_moe.a build/libspes_moe.o
+
+build/libspes_moe.dylib: build/libspes_moe.o
+	$(AS) -arch arm64 -dynamiclib -lpthread build/libspes_moe.o -o build/libspes_moe.dylib
+
+build/moe_mt: moe_mt.s build/libspes_moe.a
+	@mkdir -p build
+	$(AS) -arch arm64 -lpthread moe_mt.s build/libspes_moe.a -o build/moe_mt
 
 build/spes_tf: spes_tf.s
 	@mkdir -p build
