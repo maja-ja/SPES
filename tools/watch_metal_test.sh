@@ -61,8 +61,8 @@ run_once() {
             local test_rc=$?
 
             echo ""
-            echo "--- 3. Metal GPU + CPU Benchmark (tools/bench_hetero_q4.py --include-8b) ---"
-            python3 tools/bench_hetero_q4.py --include-8b
+            echo "--- 3. Metal GPU + CPU Benchmark (tools/bench_hetero_q4.py) ---"
+            python3 tools/bench_hetero_q4.py
             local bench_rc=$?
         fi
 

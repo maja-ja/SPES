@@ -30,6 +30,7 @@
 
 static const char *METAL_Q4_SHADER = R"(
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 // 1. Dequantize Q4_0 token embedding row -> x[0..dim-1]
@@ -363,8 +364,8 @@ kernel void matmul_q4_f16_to_half(
     }
 }
 
-// 4c. Tiled 16-Token Batched Q4_0 GEMM -> float out[batch, n_out]
-//     Unpacks each 32-weight group ONCE and reuses it across up to 16 prompt tokens!
+// 4c. Hardware simdgroup_half8x8 -> float8x8 Tiled Batched Q4_0 GEMM -> float out[batch, n_out]
+//     Tile: BM=32 tokens x BN=64 output rows x BK=32 (1 Q4_0 group), 4 simdgroups (128 threads)
 kernel void matmul_q4_batch_f16(
     device const uint4 *w_nib    [[buffer(0)]],
     device const half  *w_scales [[buffer(1)]],
@@ -376,71 +377,119 @@ kernel void matmul_q4_batch_f16(
     device const float *bias     [[buffer(7)]],
     constant uint      &flags    [[buffer(8)]],
     uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint sgid                    [[simdgroup_index_in_threadgroup]],
-    uint lane                    [[thread_index_in_simdgroup]]
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint sgid                    [[simdgroup_index_in_threadgroup]]
 ) {
-    uint r = tgid.x * 4u + sgid;
-    uint b0 = tgid.y * 16u;
-    if (r >= n_out || b0 >= batch) return;
-    uint nb = min(16u, batch - b0);
+    threadgroup half  Xs[32 * 32];
+    threadgroup half  Ws[64 * 32];
+    threadgroup float Cs[32 * 64];
+
+    uint n0 = tgid.x * 64u;
+    uint m0 = tgid.y * 32u;
+    if (n0 >= n_out || m0 >= batch) return;
 
     uint n_groups = n_in >> 5;
     ulong g_stride = (ulong)n_groups;
     ulong xh_stride = (ulong)(n_in >> 2);
-    device const uint4 *wrow = w_nib + (ulong)r * g_stride;
-    device const half  *srow = w_scales + (ulong)r * g_stride;
 
-    float sum[16];
-    for (uint k = 0; k < 16u; k++) sum[k] = 0.0f;
+    uint sg_m = (sgid >> 1) * 16u;
+    uint sg_n = (sgid & 1u) * 32u;
 
-    for (uint g = lane; g < n_groups; g += 32) {
-        uint4 pk = wrow[g];
-        float sc = float(srow[g]);
-
-        uchar4 u0 = as_type<uchar4>(pk.x);
-        half4 l0 = half4(u0 & 0x0Fu) - 8.0h;
-        half4 h0 = half4(u0 >> 4)    - 8.0h;
-        uchar4 u1 = as_type<uchar4>(pk.y);
-        half4 l1 = half4(u1 & 0x0Fu) - 8.0h;
-        half4 h1 = half4(u1 >> 4)    - 8.0h;
-        uchar4 u2 = as_type<uchar4>(pk.z);
-        half4 l2 = half4(u2 & 0x0Fu) - 8.0h;
-        half4 h2 = half4(u2 >> 4)    - 8.0h;
-        uchar4 u3 = as_type<uchar4>(pk.w);
-        half4 l3 = half4(u3 & 0x0Fu) - 8.0h;
-        half4 h3 = half4(u3 >> 4)    - 8.0h;
-
-        uint qoff = g * 8u;
-        for (uint k = 0; k < nb; k++) {
-            device const half4 *xk = xh + (ulong)(b0 + k) * xh_stride + qoff;
-            half4 acc = fma(l0, xk[0], half4(0.0h));
-            acc = fma(l1, xk[1], acc);
-            acc = fma(l2, xk[2], acc);
-            acc = fma(l3, xk[3], acc);
-            acc = fma(h0, xk[4], acc);
-            acc = fma(h1, xk[5], acc);
-            acc = fma(h2, xk[6], acc);
-            acc = fma(h3, xk[7], acc);
-            sum[k] = fma(float((acc.x + acc.y) + (acc.z + acc.w)), sc, sum[k]);
+    simdgroup_float8x8 acc[2][4];
+    for (uint i = 0; i < 2; i++) {
+        for (uint j = 0; j < 4; j++) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
     }
 
+    threadgroup half4 *Xs4 = (threadgroup half4 *)Xs;
+    threadgroup half4 *Ws4 = (threadgroup half4 *)Ws;
+
+    for (uint g = 0; g < n_groups; g++) {
+        // 1. Load 32x32 half tile of X (256 half4s = 2 half4s per thread)
+        uint qoff = g * 8u;
+        for (uint e = 0; e < 2u; e++) {
+            uint idx4 = tid + e * 128u;
+            uint r = idx4 >> 3;
+            uint c4 = idx4 & 7u;
+            uint gm = m0 + r;
+            Xs4[idx4] = (gm < batch) ? xh[(ulong)gm * xh_stride + qoff + c4] : half4(0.0h);
+        }
+
+        // 2. Dequantize 64x32 half tile of W (1 Q4_0 group per row, threads 0..63)
+        if (tid < 64u) {
+            uint gn = n0 + tid;
+            threadgroup half4 *dst4 = Ws4 + tid * 8u;
+            if (gn < n_out) {
+                ulong off = (ulong)gn * g_stride + (ulong)g;
+                uint4 pk = w_nib[off];
+                half sc = w_scales[off];
+                uchar4 u0 = as_type<uchar4>(pk.x);
+                uchar4 u1 = as_type<uchar4>(pk.y);
+                uchar4 u2 = as_type<uchar4>(pk.z);
+                uchar4 u3 = as_type<uchar4>(pk.w);
+                dst4[0] = (half4(u0 & 0x0Fu) - 8.0h) * sc;
+                dst4[1] = (half4(u1 & 0x0Fu) - 8.0h) * sc;
+                dst4[2] = (half4(u2 & 0x0Fu) - 8.0h) * sc;
+                dst4[3] = (half4(u3 & 0x0Fu) - 8.0h) * sc;
+                dst4[4] = (half4(u0 >> 4)    - 8.0h) * sc;
+                dst4[5] = (half4(u1 >> 4)    - 8.0h) * sc;
+                dst4[6] = (half4(u2 >> 4)    - 8.0h) * sc;
+                dst4[7] = (half4(u3 >> 4)    - 8.0h) * sc;
+            } else {
+                for (uint j = 0; j < 8u; j++) dst4[j] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Hardware simdgroup_half8x8 -> float8x8 MMA over K=32 (4 x 8 steps)
+        for (uint ks = 0; ks < 32u; ks += 8u) {
+            simdgroup_half8x8 a0, a1, b0, b1, b2, b3;
+            simdgroup_load(a0, Xs + (sg_m + 0u) * 32u + ks, 32);
+            simdgroup_load(a1, Xs + (sg_m + 8u) * 32u + ks, 32);
+            simdgroup_load(b0, Ws + (sg_n +  0u) * 32u + ks, 32, ulong2(0), true);
+            simdgroup_load(b1, Ws + (sg_n +  8u) * 32u + ks, 32, ulong2(0), true);
+            simdgroup_load(b2, Ws + (sg_n + 16u) * 32u + ks, 32, ulong2(0), true);
+            simdgroup_load(b3, Ws + (sg_n + 24u) * 32u + ks, 32, ulong2(0), true);
+
+            simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[0][2], a0, b2, acc[0][2]);
+            simdgroup_multiply_accumulate(acc[0][3], a0, b3, acc[0][3]);
+            simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
+            simdgroup_multiply_accumulate(acc[1][2], a1, b2, acc[1][2]);
+            simdgroup_multiply_accumulate(acc[1][3], a1, b3, acc[1][3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0; i < 2; i++) {
+        for (uint j = 0; j < 4; j++) {
+            simdgroup_store(acc[i][j], Cs + (sg_m + i * 8u) * 64u + (sg_n + j * 8u), 64);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     bool add_bias = (flags & 1u) != 0u;
     bool add_res  = (flags & 2u) != 0u;
-    float b_val = add_bias ? bias[r] : 0.0f;
-
-    for (uint k = 0; k < nb; k++) {
-        float tot = simd_sum(sum[k]);
-        if (lane == 0) {
-            ulong idx = (ulong)(b0 + k) * (ulong)n_out + (ulong)r;
-            float v = tot + b_val;
-            if (add_res) out[idx] += v;
-            else         out[idx] = v;
+    for (uint e = 0; e < 16u; e++) {
+        uint idx = tid + e * 128u;
+        uint r = idx >> 6;
+        uint c = idx & 63u;
+        uint gm = m0 + r;
+        uint gn = n0 + c;
+        if (gm < batch && gn < n_out) {
+            float v = Cs[idx];
+            if (add_bias) v += bias[gn];
+            ulong oidx = (ulong)gm * (ulong)n_out + (ulong)gn;
+            if (add_res) out[oidx] += v;
+            else         out[oidx] = v;
         }
     }
 }
 
-// 4d. Tiled 16-Token Batched Q4_0 GEMM -> half KV cache[batch, n_out]
+// 4d. Hardware simdgroup_half8x8 -> float8x8 Tiled Batched Q4_0 GEMM -> half KV cache[batch, n_out]
 kernel void matmul_q4_batch_f16_to_half(
     device const uint4 *w_nib    [[buffer(0)]],
     device const half  *w_scales [[buffer(1)]],
@@ -452,63 +501,108 @@ kernel void matmul_q4_batch_f16_to_half(
     device const float *bias     [[buffer(7)]],
     constant uint      &flags    [[buffer(8)]],
     uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint sgid                    [[simdgroup_index_in_threadgroup]],
-    uint lane                    [[thread_index_in_simdgroup]]
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint sgid                    [[simdgroup_index_in_threadgroup]]
 ) {
-    uint r = tgid.x * 4u + sgid;
-    uint b0 = tgid.y * 16u;
-    if (r >= n_out || b0 >= batch) return;
-    uint nb = min(16u, batch - b0);
+    threadgroup half  Xs[32 * 32];
+    threadgroup half  Ws[64 * 32];
+    threadgroup float Cs[32 * 64];
+
+    uint n0 = tgid.x * 64u;
+    uint m0 = tgid.y * 32u;
+    if (n0 >= n_out || m0 >= batch) return;
 
     uint n_groups = n_in >> 5;
     ulong g_stride = (ulong)n_groups;
     ulong xh_stride = (ulong)(n_in >> 2);
-    device const uint4 *wrow = w_nib + (ulong)r * g_stride;
-    device const half  *srow = w_scales + (ulong)r * g_stride;
 
-    float sum[16];
-    for (uint k = 0; k < 16u; k++) sum[k] = 0.0f;
+    uint sg_m = (sgid >> 1) * 16u;
+    uint sg_n = (sgid & 1u) * 32u;
 
-    for (uint g = lane; g < n_groups; g += 32) {
-        uint4 pk = wrow[g];
-        float sc = float(srow[g]);
-
-        uchar4 u0 = as_type<uchar4>(pk.x);
-        half4 l0 = half4(u0 & 0x0Fu) - 8.0h;
-        half4 h0 = half4(u0 >> 4)    - 8.0h;
-        uchar4 u1 = as_type<uchar4>(pk.y);
-        half4 l1 = half4(u1 & 0x0Fu) - 8.0h;
-        half4 h1 = half4(u1 >> 4)    - 8.0h;
-        uchar4 u2 = as_type<uchar4>(pk.z);
-        half4 l2 = half4(u2 & 0x0Fu) - 8.0h;
-        half4 h2 = half4(u2 >> 4)    - 8.0h;
-        uchar4 u3 = as_type<uchar4>(pk.w);
-        half4 l3 = half4(u3 & 0x0Fu) - 8.0h;
-        half4 h3 = half4(u3 >> 4)    - 8.0h;
-
-        uint qoff = g * 8u;
-        for (uint k = 0; k < nb; k++) {
-            device const half4 *xk = xh + (ulong)(b0 + k) * xh_stride + qoff;
-            half4 acc = fma(l0, xk[0], half4(0.0h));
-            acc = fma(l1, xk[1], acc);
-            acc = fma(l2, xk[2], acc);
-            acc = fma(l3, xk[3], acc);
-            acc = fma(h0, xk[4], acc);
-            acc = fma(h1, xk[5], acc);
-            acc = fma(h2, xk[6], acc);
-            acc = fma(h3, xk[7], acc);
-            sum[k] = fma(float((acc.x + acc.y) + (acc.z + acc.w)), sc, sum[k]);
+    simdgroup_float8x8 acc[2][4];
+    for (uint i = 0; i < 2; i++) {
+        for (uint j = 0; j < 4; j++) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
     }
 
-    bool add_bias = (flags & 1u) != 0u;
-    float b_val = add_bias ? bias[r] : 0.0f;
+    threadgroup half4 *Xs4 = (threadgroup half4 *)Xs;
+    threadgroup half4 *Ws4 = (threadgroup half4 *)Ws;
 
-    for (uint k = 0; k < nb; k++) {
-        float tot = simd_sum(sum[k]);
-        if (lane == 0) {
-            ulong idx = (ulong)(b0 + k) * (ulong)n_out + (ulong)r;
-            out[idx] = half(clamp(tot + b_val, -65000.0f, 65000.0f));
+    for (uint g = 0; g < n_groups; g++) {
+        uint qoff = g * 8u;
+        for (uint e = 0; e < 2u; e++) {
+            uint idx4 = tid + e * 128u;
+            uint r = idx4 >> 3;
+            uint c4 = idx4 & 7u;
+            uint gm = m0 + r;
+            Xs4[idx4] = (gm < batch) ? xh[(ulong)gm * xh_stride + qoff + c4] : half4(0.0h);
+        }
+
+        if (tid < 64u) {
+            uint gn = n0 + tid;
+            threadgroup half4 *dst4 = Ws4 + tid * 8u;
+            if (gn < n_out) {
+                ulong off = (ulong)gn * g_stride + (ulong)g;
+                uint4 pk = w_nib[off];
+                half sc = w_scales[off];
+                uchar4 u0 = as_type<uchar4>(pk.x);
+                uchar4 u1 = as_type<uchar4>(pk.y);
+                uchar4 u2 = as_type<uchar4>(pk.z);
+                uchar4 u3 = as_type<uchar4>(pk.w);
+                dst4[0] = (half4(u0 & 0x0Fu) - 8.0h) * sc;
+                dst4[1] = (half4(u1 & 0x0Fu) - 8.0h) * sc;
+                dst4[2] = (half4(u2 & 0x0Fu) - 8.0h) * sc;
+                dst4[3] = (half4(u3 & 0x0Fu) - 8.0h) * sc;
+                dst4[4] = (half4(u0 >> 4)    - 8.0h) * sc;
+                dst4[5] = (half4(u1 >> 4)    - 8.0h) * sc;
+                dst4[6] = (half4(u2 >> 4)    - 8.0h) * sc;
+                dst4[7] = (half4(u3 >> 4)    - 8.0h) * sc;
+            } else {
+                for (uint j = 0; j < 8u; j++) dst4[j] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint ks = 0; ks < 32u; ks += 8u) {
+            simdgroup_half8x8 a0, a1, b0, b1, b2, b3;
+            simdgroup_load(a0, Xs + (sg_m + 0u) * 32u + ks, 32);
+            simdgroup_load(a1, Xs + (sg_m + 8u) * 32u + ks, 32);
+            simdgroup_load(b0, Ws + (sg_n +  0u) * 32u + ks, 32, ulong2(0), true);
+            simdgroup_load(b1, Ws + (sg_n +  8u) * 32u + ks, 32, ulong2(0), true);
+            simdgroup_load(b2, Ws + (sg_n + 16u) * 32u + ks, 32, ulong2(0), true);
+            simdgroup_load(b3, Ws + (sg_n + 24u) * 32u + ks, 32, ulong2(0), true);
+
+            simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[0][2], a0, b2, acc[0][2]);
+            simdgroup_multiply_accumulate(acc[0][3], a0, b3, acc[0][3]);
+            simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
+            simdgroup_multiply_accumulate(acc[1][2], a1, b2, acc[1][2]);
+            simdgroup_multiply_accumulate(acc[1][3], a1, b3, acc[1][3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0; i < 2; i++) {
+        for (uint j = 0; j < 4; j++) {
+            simdgroup_store(acc[i][j], Cs + (sg_m + i * 8u) * 64u + (sg_n + j * 8u), 64);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool add_bias = (flags & 1u) != 0u;
+    for (uint e = 0; e < 16u; e++) {
+        uint idx = tid + e * 128u;
+        uint r = idx >> 6;
+        uint c = idx & 63u;
+        uint gm = m0 + r;
+        uint gn = n0 + c;
+        if (gm < batch && gn < n_out) {
+            float v = Cs[idx];
+            if (add_bias) v += bias[gn];
+            out[(ulong)gm * (ulong)n_out + (ulong)gn] = half(clamp(v, -65000.0f, 65000.0f));
         }
     }
 }
@@ -1290,8 +1384,8 @@ static inline void encode_matmul_q4_batch(
     [enc setBuffer:g_buf_weights    offset:b_off           atIndex:7];
     [enc setBytes:&flags            length:4               atIndex:8];
 
-    uint32_t tg_x = (n_out + 3u) >> 2;  // 4 simdgroups = 4 rows per TG
-    uint32_t tg_y = (batch + 15u) >> 4; // 16 tokens per TG
+    uint32_t tg_x = (n_out + 63u) >> 6; // 64 output rows per TG (simdgroup_half8x8)
+    uint32_t tg_y = (batch + 31u) >> 5; // 32 prompt tokens per TG
     [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 

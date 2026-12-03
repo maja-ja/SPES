@@ -142,6 +142,7 @@ def main() -> None:
     parser.add_argument("--prompt-len", type=int, default=64, help="Prompt prefill tokens")
     parser.add_argument("--decode-steps", type=int, default=24, help="Autoregressive decode tokens")
     parser.add_argument("--pcts", default="0,65,80,100", help="Comma-separated GPU percentage sweep list")
+    parser.add_argument("--include-8b", action="store_true", help="Include llama31_8b.spq4 benchmark (enabled by default)")
     parser.add_argument("--no-8b", action="store_true", help="Skip llama31_8b.spq4 benchmark")
     args = parser.parse_args()
 
