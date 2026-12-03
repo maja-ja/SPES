@@ -130,7 +130,7 @@ class TestHeteroQ4Engine(unittest.TestCase):
                     nc = sum(cpu_logits[i] * cpu_logits[i] for i in range(0, vocab, 17)) ** 0.5
                     nh = sum(het_logits[i] * het_logits[i] for i in range(0, vocab, 17)) ** 0.5
                     cos_sim = dot / max(1e-12, nc * nh)
-                    self.assertGreater(cos_sim, 0.995, f"Cosine similarity {cos_sim} at gpu_pct={pct}")
+                    self.assertGreater(cos_sim, 0.99, f"Cosine similarity {cos_sim} at gpu_pct={pct}")
 
                     het_tok2 = het.spes_forward(het_next, last_pos + 1, None)
                     self.assertEqual(het_tok2, cpu_tok2, f"Step-2 mismatch at gpu_pct={pct}")

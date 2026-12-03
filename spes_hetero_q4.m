@@ -1,10 +1,16 @@
 // ============================================================================
-// SPES-Hetero-Q4 — Zero-Copy Metal GPU + ARM64 Hardware-SDOT Co-Execution
+// SPES-Hetero-Q4 — Single-Command-Buffer Metal GPU + ARM64 SDOT Engine
 //
 // Reads the exact .spq4 format (magic 0x53505134) into Apple Unified Memory
-// (MTLResourceStorageModeShared) and executes every Transformer projection
-// simultaneously across Metal GPU SIMD-groups and 4 ARM64 CPU SDOT cores.
-// Automatically falls back to 100% CPU ARM64 SDOT when Metal is unavailable.
+// (MTLResourceStorageModeShared).
+// - When Metal GPU is available and gpu_pct > 0:
+//     Runs all Transformer layers inside ONE Metal Command Buffer per token
+//     using fused RMSNorm+Quant, 4-row-per-simdgroup uint4 Q4_0 GEMV, fused
+//     bias/residual add, and online-softmax GQA (eliminating 112/113 syncs).
+//     On the massive LM Head (vocab projection), optionally co-executes
+//     [0, gpu_rows) on Metal GPU and [gpu_rows, vocab) on 4 ARM64 SDOT cores!
+// - When Metal is unavailable or gpu_pct == 0:
+//     Automatically runs 100% on the 4-P-core ARM64 Hardware-SDOT pool.
 // ============================================================================
 
 #import <Foundation/Foundation.h>
@@ -22,55 +28,368 @@
 
 #define SPQ4_MAGIC 0x53505134u
 #define CPU_THREADS 4
-#define HETERO_MIN_GPU_ROWS 256
 
 static const char *METAL_Q4_SHADER = R"(
 #include <metal_stdlib>
 using namespace metal;
 
-kernel void matmul_q4_range(
-    device const uint  *w_nib    [[buffer(0)]],
+// 1. Dequantize Q4_0 token embedding row -> x[0..dim-1]
+kernel void dequant_embed_q4(
+    device const uchar *w_nib    [[buffer(0)]],
+    device const float *w_scales [[buffer(1)]],
+    device float       *out_x    [[buffer(2)]],
+    constant uint      &token    [[buffer(3)]],
+    constant uint      &dim      [[buffer(4)]],
+    uint gid                     [[thread_position_in_grid]]
+) {
+    uint n_groups = dim >> 5;
+    if (gid >= n_groups) return;
+    ulong nib_base = (ulong)token * (ulong)(dim >> 1) + (ulong)gid * 16ul;
+    float s = w_scales[(ulong)token * (ulong)n_groups + (ulong)gid];
+    uint out_base = gid << 5;
+    for (uint b = 0; b < 16; b++) {
+        uchar bv = w_nib[nib_base + b];
+        out_x[out_base + b]      = float(int(bv & 0x0Fu) - 8) * s;
+        out_x[out_base + 16 + b] = float(int(bv >> 4) - 8) * s;
+    }
+}
+
+// 2. Fused RMSNorm + INT8 quantization (1 threadgroup of 256 threads)
+kernel void rmsnorm_quant_i8(
+    device const float *x       [[buffer(0)]],
+    device const float *weight  [[buffer(1)]],
+    device float       *xb      [[buffer(2)]],
+    device char        *qx      [[buffer(3)]],
+    device float       *x_scale [[buffer(4)]],
+    constant uint      &n       [[buffer(5)]],
+    constant float     &eps     [[buffer(6)]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint sgid                   [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sg_buf[8];
+
+    // Pass 1: sum of squares
+    float ss = 0.0f;
+    for (uint i = tid; i < n; i += 256) {
+        float v = x[i];
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) sg_buf[sgid] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total_ss = (lane < 8) ? sg_buf[lane] : 0.0f;
+    total_ss = simd_sum(total_ss);
+    float inv_rms = rsqrt(total_ss / float(n) + eps);
+
+    // Pass 2: normalize and find max_abs
+    float local_max = 0.0f;
+    for (uint i = tid; i < n; i += 256) {
+        float v = x[i] * inv_rms * weight[i];
+        xb[i] = v;
+        local_max = max(local_max, fabs(v));
+    }
+    local_max = simd_max(local_max);
+    if (lane == 0) sg_buf[sgid] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float max_abs = (lane < 8) ? sg_buf[lane] : 0.0f;
+    max_abs = simd_max(max_abs);
+
+    float inv_scale = 0.0f;
+    float scale = 1.0f;
+    if (max_abs > 1.0e-5f) {
+        inv_scale = 127.0f / max_abs;
+        scale = max_abs / 127.0f;
+    }
+    if (tid == 0) {
+        x_scale[0] = scale;
+    }
+
+    // Pass 3: quantize to int8
+    for (uint i = tid; i < n; i += 256) {
+        qx[i] = char(clamp(int(rint(xb[i] * inv_scale)), -127, 127));
+    }
+}
+
+// 3. Standalone INT8 quantization (1 threadgroup of 256 threads)
+kernel void quantize_i8_metal(
+    device const float *src     [[buffer(0)]],
+    device char        *qx      [[buffer(1)]],
+    device float       *x_scale [[buffer(2)]],
+    constant uint      &n       [[buffer(3)]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint sgid                   [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sg_buf[8];
+    float local_max = 0.0f;
+    for (uint i = tid; i < n; i += 256) {
+        local_max = max(local_max, fabs(src[i]));
+    }
+    local_max = simd_max(local_max);
+    if (lane == 0) sg_buf[sgid] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float max_abs = (lane < 8) ? sg_buf[lane] : 0.0f;
+    max_abs = simd_max(max_abs);
+
+    float inv_scale = 0.0f;
+    float scale = 1.0f;
+    if (max_abs > 1.0e-5f) {
+        inv_scale = 127.0f / max_abs;
+        scale = max_abs / 127.0f;
+    }
+    if (tid == 0) {
+        x_scale[0] = scale;
+    }
+    for (uint i = tid; i < n; i += 256) {
+        qx[i] = char(clamp(int(rint(src[i] * inv_scale)), -127, 127));
+    }
+}
+
+// 4. Fused SwiGLU(hb, hb2) + INT8 quantization (1 threadgroup of 256 threads)
+kernel void swiglu_quant_i8(
+    device float       *hb      [[buffer(0)]],
+    device const float *hb2     [[buffer(1)]],
+    device char        *qx      [[buffer(2)]],
+    device float       *x_scale [[buffer(3)]],
+    constant uint      &n       [[buffer(4)]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint sgid                   [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sg_buf[8];
+    float local_max = 0.0f;
+    for (uint i = tid; i < n; i += 256) {
+        float v = hb[i];
+        float r = (v / (1.0f + exp(-v))) * hb2[i];
+        hb[i] = r;
+        local_max = max(local_max, fabs(r));
+    }
+    local_max = simd_max(local_max);
+    if (lane == 0) sg_buf[sgid] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float max_abs = (lane < 8) ? sg_buf[lane] : 0.0f;
+    max_abs = simd_max(max_abs);
+
+    float inv_scale = 0.0f;
+    float scale = 1.0f;
+    if (max_abs > 1.0e-5f) {
+        inv_scale = 127.0f / max_abs;
+        scale = max_abs / 127.0f;
+    }
+    if (tid == 0) {
+        x_scale[0] = scale;
+    }
+    for (uint i = tid; i < n; i += 256) {
+        qx[i] = char(clamp(int(rint(hb[i] * inv_scale)), -127, 127));
+    }
+}
+
+// Helper: unpack one 32-weight Q4_0 group (uint4 = 16 bytes) via uchar4 and dot with 32 int8s
+// Uses identity: sum((q - 8) * x) = sum(q * x) - 8 * sum(x), sharing x_sum8 across 4 rows!
+inline float dot_q4_group_f32(
+    uint4 pk,
+    float4 xl0, float4 xl1, float4 xl2, float4 xl3,
+    float4 xh0, float4 xh1, float4 xh2, float4 xh3,
+    float x_sum8
+) {
+    float4 acc = float4(0.0f);
+
+    uchar4 b0 = as_type<uchar4>(pk.x);
+    acc = fma(float4(b0 & 0x0Fu), xl0, acc);
+    acc = fma(float4(b0 >> 4),    xh0, acc);
+
+    uchar4 b1 = as_type<uchar4>(pk.y);
+    acc = fma(float4(b1 & 0x0Fu), xl1, acc);
+    acc = fma(float4(b1 >> 4),    xh1, acc);
+
+    uchar4 b2 = as_type<uchar4>(pk.z);
+    acc = fma(float4(b2 & 0x0Fu), xl2, acc);
+    acc = fma(float4(b2 >> 4),    xh2, acc);
+
+    uchar4 b3 = as_type<uchar4>(pk.w);
+    acc = fma(float4(b3 & 0x0Fu), xl3, acc);
+    acc = fma(float4(b3 >> 4),    xh3, acc);
+
+    return ((acc.x + acc.y) + (acc.z + acc.w)) - x_sum8;
+}
+
+// 5. High-throughput 4-row-per-simdgroup Q4_0 GEMV with 128-bit uint4 loads
+//    flags: bit 0 = add bias (buffer 7), bit 1 = accumulate into out (residual add)
+kernel void matmul_q4_v4(
+    device const uint4 *w_nib    [[buffer(0)]],
     device const float *w_scales [[buffer(1)]],
     device const char4 *qx       [[buffer(2)]],
     device float       *out      [[buffer(3)]],
-    constant uint      &n_in     [[buffer(4)]],
-    constant float     &x_scale  [[buffer(5)]],
-    constant uint      &row_off  [[buffer(6)]],
-    uint gid                     [[threadgroup_position_in_grid]],
+    device const float *x_scale  [[buffer(4)]],
+    constant uint      &n_in     [[buffer(5)]],
+    constant uint      &n_out    [[buffer(6)]],
+    device const float *bias     [[buffer(7)]],
+    constant uint      &flags    [[buffer(8)]],
+    uint tgid                    [[threadgroup_position_in_grid]],
+    uint sgid                    [[simdgroup_index_in_threadgroup]],
     uint lane                    [[thread_index_in_simdgroup]]
 ) {
-    uint row = row_off + gid;
+    // 2 simdgroups per threadgroup, 4 rows per simdgroup -> 8 rows per threadgroup
+    uint row0 = (tgid * 2u + sgid) * 4u;
+    if (row0 >= n_out) return;
+
     uint n_groups = n_in >> 5;
-    uint nib_uint_stride = n_in >> 3;
-    device const uint *wrow = w_nib + (ulong)row * (ulong)nib_uint_stride;
-    device const float *srow = w_scales + (ulong)row * (ulong)n_groups;
+    ulong g_stride = (ulong)n_groups;
 
-    float fsum = 0.0f;
+    uint r0 = row0;
+    uint r1 = min(row0 + 1u, n_out - 1u);
+    uint r2 = min(row0 + 2u, n_out - 1u);
+    uint r3 = min(row0 + 3u, n_out - 1u);
+
+    device const uint4 *w0 = w_nib + (ulong)r0 * g_stride;
+    device const uint4 *w1 = w_nib + (ulong)r1 * g_stride;
+    device const uint4 *w2 = w_nib + (ulong)r2 * g_stride;
+    device const uint4 *w3 = w_nib + (ulong)r3 * g_stride;
+
+    device const float *s0 = w_scales + (ulong)r0 * g_stride;
+    device const float *s1 = w_scales + (ulong)r1 * g_stride;
+    device const float *s2 = w_scales + (ulong)r2 * g_stride;
+    device const float *s3 = w_scales + (ulong)r3 * g_stride;
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    float sum2 = 0.0f;
+    float sum3 = 0.0f;
+
     for (uint g = lane; g < n_groups; g += 32) {
-        int grp_acc = 0;
-        for (uint k = 0; k < 4; k++) {
-            uint pk = wrow[g * 4 + k];
-            char4 xl = qx[g * 8 + k];
-            char4 xh = qx[g * 8 + 4 + k];
+        uint qbase = g * 8u;
+        float4 xl0 = float4(qx[qbase + 0]);
+        float4 xl1 = float4(qx[qbase + 1]);
+        float4 xl2 = float4(qx[qbase + 2]);
+        float4 xl3 = float4(qx[qbase + 3]);
+        float4 xh0 = float4(qx[qbase + 4]);
+        float4 xh1 = float4(qx[qbase + 5]);
+        float4 xh2 = float4(qx[qbase + 6]);
+        float4 xh3 = float4(qx[qbase + 7]);
+        float4 xs4 = (xl0 + xl1) + (xl2 + xl3) + (xh0 + xh1) + (xh2 + xh3);
+        float x_sum8 = 8.0f * ((xs4.x + xs4.y) + (xs4.z + xs4.w));
 
-            int l0 = (int)(pk & 0x0Fu) - 8;
-            int h0 = (int)((pk >> 4) & 0x0Fu) - 8;
-            int l1 = (int)((pk >> 8) & 0x0Fu) - 8;
-            int h1 = (int)((pk >> 12) & 0x0Fu) - 8;
-            int l2 = (int)((pk >> 16) & 0x0Fu) - 8;
-            int h2 = (int)((pk >> 20) & 0x0Fu) - 8;
-            int l3 = (int)((pk >> 24) & 0x0Fu) - 8;
-            int h3 = (int)((pk >> 28) & 0x0Fu) - 8;
-
-            grp_acc += l0 * (int)xl.x + l1 * (int)xl.y + l2 * (int)xl.z + l3 * (int)xl.w;
-            grp_acc += h0 * (int)xh.x + h1 * (int)xh.y + h2 * (int)xh.z + h3 * (int)xh.w;
-        }
-        fsum += float(grp_acc) * srow[g];
+        sum0 = fma(dot_q4_group_f32(w0[g], xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, x_sum8), s0[g], sum0);
+        sum1 = fma(dot_q4_group_f32(w1[g], xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, x_sum8), s1[g], sum1);
+        sum2 = fma(dot_q4_group_f32(w2[g], xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, x_sum8), s2[g], sum2);
+        sum3 = fma(dot_q4_group_f32(w3[g], xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, x_sum8), s3[g], sum3);
     }
 
-    float total = simd_sum(fsum);
+    sum0 = simd_sum(sum0);
+    sum1 = simd_sum(sum1);
+    sum2 = simd_sum(sum2);
+    sum3 = simd_sum(sum3);
+
     if (lane == 0) {
-        out[row] = total * x_scale;
+        float xs = x_scale[0];
+        float vals[4] = {sum0 * xs, sum1 * xs, sum2 * xs, sum3 * xs};
+        bool add_bias = (flags & 1u) != 0u;
+        bool add_res  = (flags & 2u) != 0u;
+        for (uint k = 0; k < 4u; k++) {
+            uint r = row0 + k;
+            if (r < n_out) {
+                float v = vals[k];
+                if (add_bias) v += bias[r];
+                if (add_res)  out[r] += v;
+                else          out[r] = v;
+            }
+        }
+    }
+}
+
+// 6. RoPE in-place on Q and K[pos]
+kernel void apply_rope_metal(
+    device float   *q          [[buffer(0)]],
+    device float   *k          [[buffer(1)]],
+    constant uint  &dim        [[buffer(2)]],
+    constant uint  &kv_dim     [[buffer(3)]],
+    constant uint  &head_dim   [[buffer(4)]],
+    constant uint  &pos        [[buffer(5)]],
+    constant float &rope_theta [[buffer(6)]],
+    uint gid                   [[thread_position_in_grid]]
+) {
+    uint i = gid * 2u;
+    if (i >= dim) return;
+    uint hd = i % head_dim;
+    float freq = 1.0f / pow(rope_theta, float(hd) / float(head_dim));
+    float val = float(pos) * freq;
+    float fcr = cos(val);
+    float fci = sin(val);
+
+    float q0 = q[i];
+    float q1 = q[i + 1u];
+    q[i]      = q0 * fcr - q1 * fci;
+    q[i + 1u] = q0 * fci + q1 * fcr;
+
+    if (i < kv_dim) {
+        float k0 = k[i];
+        float k1 = k[i + 1u];
+        k[i]      = k0 * fcr - k1 * fci;
+        k[i + 1u] = k0 * fci + k1 * fcr;
+    }
+}
+
+// 7. Single-pass online-softmax Causal GQA (1 simdgroup = 32 lanes per head)
+kernel void gqa_attention_metal(
+    device const float *q        [[buffer(0)]],
+    device const float *k_cache  [[buffer(1)]],
+    device const float *v_cache  [[buffer(2)]],
+    device float       *xb       [[buffer(3)]],
+    constant uint      &head_dim [[buffer(4)]],
+    constant uint      &kv_dim   [[buffer(5)]],
+    constant uint      &kv_mul   [[buffer(6)]],
+    constant uint      &pos      [[buffer(7)]],
+    constant float     &inv_sqrt [[buffer(8)]],
+    uint h                       [[threadgroup_position_in_grid]],
+    uint lane                    [[thread_index_in_simdgroup]]
+) {
+    device const float *qh = q + (ulong)h * (ulong)head_dim;
+    device float *xb_h = xb + (ulong)h * (ulong)head_dim;
+    ulong kv_h_off = (ulong)(h / kv_mul) * (ulong)head_dim;
+
+    float q_reg[8];
+    float acc[8];
+    uint n_iters = (head_dim + 31u) >> 5;
+    for (uint j = 0; j < n_iters; j++) {
+        uint d = lane + j * 32u;
+        q_reg[j] = (d < head_dim) ? qh[d] : 0.0f;
+        acc[j] = 0.0f;
+    }
+
+    float m_val = -1.0e30f;
+    float l_sum = 0.0f;
+
+    for (uint t = 0; t <= pos; t++) {
+        ulong kv_base = (ulong)t * (ulong)kv_dim + kv_h_off;
+        device const float *kh = k_cache + kv_base;
+        device const float *vh = v_cache + kv_base;
+
+        float dot = 0.0f;
+        for (uint j = 0; j < n_iters; j++) {
+            uint d = lane + j * 32u;
+            if (d < head_dim) dot = fma(q_reg[j], kh[d], dot);
+        }
+        float score = simd_sum(dot) * inv_sqrt;
+        float m_new = max(m_val, score);
+        float alpha = exp(m_val - m_new);
+        float p = exp(score - m_new);
+        l_sum = l_sum * alpha + p;
+        for (uint j = 0; j < n_iters; j++) {
+            uint d = lane + j * 32u;
+            if (d < head_dim) acc[j] = fma(p, vh[d], acc[j] * alpha);
+        }
+        m_val = m_new;
+    }
+
+    float inv_l = 1.0f / l_sum;
+    for (uint j = 0; j < n_iters; j++) {
+        uint d = lane + j * 32u;
+        if (d < head_dim) xb_h[d] = acc[j] * inv_l;
     }
 }
 )";
@@ -118,7 +437,7 @@ static uint8_t *g_w_w3 = NULL;
 static float   *g_w_rms_final = NULL;
 static uint8_t *g_w_wcls = NULL;
 
-// Runtime activation buffers
+// Runtime activation buffers (shared with Metal when GPU is available)
 static float  *g_st_x = NULL;
 static float  *g_st_xb = NULL;
 static float  *g_st_xb2 = NULL;
@@ -126,27 +445,43 @@ static float  *g_st_hb = NULL;
 static float  *g_st_hb2 = NULL;
 static float  *g_st_q = NULL;
 static int8_t *g_st_qx = NULL;
-static float  *g_st_out = NULL;
+static float  *g_st_x_scale = NULL;
 static float  *g_st_att = NULL;
 static float  *g_st_logits = NULL;
 static float  *g_st_k_cache = NULL;
 static float  *g_st_v_cache = NULL;
 
-// Metal state (nil if unavailable or disabled)
+// Metal state
 static id<MTLDevice> g_mtl_dev = nil;
 static id<MTLCommandQueue> g_mtl_queue = nil;
-static id<MTLComputePipelineState> g_pso_q4 = nil;
+static id<MTLComputePipelineState> g_pso_dequant = nil;
+static id<MTLComputePipelineState> g_pso_rmsnorm_q = nil;
+static id<MTLComputePipelineState> g_pso_quant = nil;
+static id<MTLComputePipelineState> g_pso_swiglu_q = nil;
+static id<MTLComputePipelineState> g_pso_matmul = nil;
+static id<MTLComputePipelineState> g_pso_rope = nil;
+static id<MTLComputePipelineState> g_pso_gqa = nil;
+
 static id<MTLBuffer> g_buf_weights = nil;
+static id<MTLBuffer> g_buf_x = nil;
+static id<MTLBuffer> g_buf_xb = nil;
+static id<MTLBuffer> g_buf_hb = nil;
+static id<MTLBuffer> g_buf_hb2 = nil;
+static id<MTLBuffer> g_buf_q = nil;
 static id<MTLBuffer> g_buf_qx = nil;
-static id<MTLBuffer> g_buf_out = nil;
+static id<MTLBuffer> g_buf_x_scale = nil;
+static id<MTLBuffer> g_buf_logits = nil;
+static id<MTLBuffer> g_buf_k_cache = nil;
+static id<MTLBuffer> g_buf_v_cache = nil;
+
 static int g_gpu_available = 0;
-static int g_gpu_pct = 55;
+static int g_gpu_pct = 85;
 static char g_device_name[128] = "ARM64 CPU (SDOT fallback)";
 
 // Sampler PRNG state
 static uint32_t g_samp_rng = 0x53504553u;
 
-// Persistent CPU worker pool for concurrent CPU+GPU slice execution
+// Persistent CPU worker pool
 typedef struct {
     float         *out;
     const int8_t  *qx;
@@ -288,6 +623,15 @@ static void dispatch_cpu_jobs(int n_jobs) {
     }
 }
 
+static id<MTLComputePipelineState> make_pso(id<MTLLibrary> lib, NSString *name) {
+    NSError *err = nil;
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    if (!fn) return nil;
+    id<MTLComputePipelineState> pso = [g_mtl_dev newComputePipelineStateWithFunction:fn error:&err];
+    [fn release];
+    return pso;
+}
+
 static void init_metal_once(void) {
     static int inited = 0;
     if (inited) return;
@@ -309,14 +653,26 @@ static void init_metal_once(void) {
         NSString *src = [NSString stringWithUTF8String:METAL_Q4_SHADER];
         id<MTLLibrary> lib = [g_mtl_dev newLibraryWithSource:src options:nil error:&err];
         if (!lib) {
+            if (err) {
+                fprintf(stderr, "[SPES-Hetero] Metal shader compile error: %s\n",
+                        [[err localizedDescription] UTF8String]);
+            }
             g_mtl_dev = nil;
             g_gpu_available = 0;
             return;
         }
-        id<MTLFunction> fn = [lib newFunctionWithName:@"matmul_q4_range"];
-        g_pso_q4 = [g_mtl_dev newComputePipelineStateWithFunction:fn error:&err];
-        g_mtl_queue = [g_mtl_dev newCommandQueue];
-        if (!g_pso_q4 || !g_mtl_queue) {
+        g_pso_dequant   = make_pso(lib, @"dequant_embed_q4");
+        g_pso_rmsnorm_q = make_pso(lib, @"rmsnorm_quant_i8");
+        g_pso_quant     = make_pso(lib, @"quantize_i8_metal");
+        g_pso_swiglu_q  = make_pso(lib, @"swiglu_quant_i8");
+        g_pso_matmul    = make_pso(lib, @"matmul_q4_v4");
+        g_pso_rope      = make_pso(lib, @"apply_rope_metal");
+        g_pso_gqa       = make_pso(lib, @"gqa_attention_metal");
+        g_mtl_queue     = [g_mtl_dev newCommandQueue];
+        [lib release];
+
+        if (!g_pso_dequant || !g_pso_rmsnorm_q || !g_pso_quant || !g_pso_swiglu_q ||
+            !g_pso_matmul || !g_pso_rope || !g_pso_gqa || !g_mtl_queue) {
             g_mtl_dev = nil;
             g_gpu_available = 0;
             return;
@@ -325,6 +681,10 @@ static void init_metal_once(void) {
         snprintf(g_device_name, sizeof(g_device_name), "%s + ARM64 SDOT", [[g_mtl_dev name] UTF8String]);
     }
 }
+
+// ============================================================================
+// Pure CPU ARM64 SDOT helpers (used when gpu_pct == 0 or Metal unavailable)
+// ============================================================================
 
 static float quantize_f32_to_i8(int8_t *dst, const float *src, uint32_t n) {
     float32x4_t vmax = vdupq_n_f32(0.0f);
@@ -360,73 +720,19 @@ static float quantize_f32_to_i8(int8_t *dst, const float *src, uint32_t n) {
     return scale;
 }
 
-typedef struct {
-    float         *out;
-    size_t         out_buf_offset;
-    const uint8_t *q4_blk;
-    uint32_t       n_in;
-    uint32_t       n_out;
-} MatTask;
-
-// Execute 1..3 matrix projections sharing the same input vector `x` simultaneously on GPU + CPU!
-static void matmul_q4_hetero_batch(const MatTask *tasks, int n_tasks, const float *x, uint32_t n_in) {
+static void matmul_q4_cpu_only(float *out, const float *x, const uint8_t *q4_blk, uint32_t n_in, uint32_t n_out) {
     float xs = quantize_f32_to_i8(g_st_qx, x, n_in);
-    int use_gpu = (g_gpu_available && g_gpu_pct > 0 && g_buf_weights != nil);
-    id<MTLCommandBuffer> cb = nil;
-    id<MTLComputeCommandEncoder> enc = nil;
-    int cpu_job_idx = 0;
-
-    for (int t = 0; t < n_tasks; t++) {
-        const MatTask *tk = &tasks[t];
-        const uint8_t *qw = tk->q4_blk;
-        const float *ws = (const float *)(qw + (size_t)tk->n_out * (tk->n_in >> 1));
-        uint32_t gpu_rows = 0;
-        if (use_gpu && tk->n_out >= HETERO_MIN_GPU_ROWS) {
-            gpu_rows = (tk->n_out * (uint32_t)g_gpu_pct) / 100u;
+    const uint8_t *qw = q4_blk;
+    const float *ws = (const float *)(qw + (size_t)n_out * (n_in >> 1));
+    g_cpu_jobs[0] = (CpuMatJob){out, g_st_qx, qw, ws, xs, n_in, 0, n_out};
+    if (n_out < 64) {
+        size_t nib_stride = (size_t)n_in >> 1;
+        size_t sc_stride = (size_t)n_in >> 5;
+        for (uint32_t r = 0; r < n_out; r++) {
+            out[r] = dot_q4_sdot_cpu(qw + (size_t)r * nib_stride, g_st_qx, ws + (size_t)r * sc_stride, n_in) * xs;
         }
-        if (gpu_rows > 0) {
-            if (!cb) {
-                cb = [g_mtl_queue commandBuffer];
-                enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:g_pso_q4];
-                [enc setBuffer:g_buf_qx offset:0 atIndex:2];
-                [enc setBytes:&n_in length:4 atIndex:4];
-                [enc setBytes:&xs length:4 atIndex:5];
-            }
-            size_t qw_off = (size_t)(qw - g_model_buf);
-            size_t ws_off = (size_t)((const uint8_t *)ws - g_model_buf);
-            uint32_t row_off = 0;
-            [enc setBuffer:g_buf_weights offset:qw_off atIndex:0];
-            [enc setBuffer:g_buf_weights offset:ws_off atIndex:1];
-            [enc setBuffer:g_buf_out offset:tk->out_buf_offset atIndex:3];
-            [enc setBytes:&row_off length:4 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(gpu_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        }
-        if (gpu_rows < tk->n_out) {
-            g_cpu_jobs[cpu_job_idx++] = (CpuMatJob){
-                tk->out, g_st_qx, qw, ws, xs, tk->n_in, gpu_rows, tk->n_out
-            };
-        }
-    }
-
-    if (enc) {
-        [enc endEncoding];
-        [cb commit];
-    }
-    if (cpu_job_idx > 0) {
-        if (n_tasks == 1 && tasks[0].n_out < 64) {
-            CpuMatJob tail = g_cpu_jobs[0];
-            size_t nib_stride = (size_t)tail.n_in >> 1;
-            size_t sc_stride = (size_t)tail.n_in >> 5;
-            for (uint32_t r = tail.row_start; r < tail.row_end; r++) {
-                tail.out[r] = dot_q4_sdot_cpu(tail.qw + (size_t)r * nib_stride, tail.qx, tail.ws + (size_t)r * sc_stride, tail.n_in) * tail.xs;
-            }
-        } else {
-            dispatch_cpu_jobs(cpu_job_idx);
-        }
-    }
-    if (cb) {
-        [cb waitUntilCompleted];
+    } else {
+        dispatch_cpu_jobs(1);
     }
 }
 
@@ -457,7 +763,7 @@ static void vec_add(float *dst, const float *src, uint32_t n) {
     for (; i < n; i++) dst[i] += src[i];
 }
 
-static void apply_rope(float *q, float *k, uint32_t pos) {
+static void apply_rope_cpu(float *q, float *k, uint32_t pos) {
     for (uint32_t i = 0; i < g_cfg.dim; i += 2) {
         uint32_t hd = i % g_head_dim;
         float freq = 1.0f / powf(g_cfg.rope_theta, (float)hd / (float)g_head_dim);
@@ -490,24 +796,26 @@ static void softmax_inplace(float *buf, uint32_t size) {
 }
 
 static float dot_f32_neon(const float *a, const float *b, uint32_t n) {
-    float32x4_t acc = vdupq_n_f32(0.0f);
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
     uint32_t i = 0;
-    for (; i + 4 <= n; i += 4) {
-        acc = vfmaq_f32(acc, vld1q_f32(a + i), vld1q_f32(b + i));
+    for (; i + 8 <= n; i += 8) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
     }
-    float s = vaddvq_f32(acc);
+    acc0 = vaddq_f32(acc0, acc1);
+    for (; i + 4 <= n; i += 4) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
+    }
+    float s = vaddvq_f32(acc0);
     for (; i < n; i++) s += a[i] * b[i];
     return s;
 }
 
-static float *qwen_hetero_forward(int token, int pos, int skip_logits) {
-  @autoreleasepool {
+static float *qwen_cpu_forward(int token, int pos, int skip_logits) {
     uint32_t dim = g_cfg.dim;
     uint32_t hidden = g_cfg.hidden;
-    if (pos < 0) pos = 0;
-    if ((uint32_t)pos >= g_cfg.seq_len) pos = (int)g_cfg.seq_len - 1;
 
-    // 1. Dequantize token embedding row
     const uint8_t *nib_base = g_w_tok_emb;
     const float *sc_base = (const float *)(g_w_tok_emb + (size_t)g_cfg.vocab * (dim >> 1));
     const uint8_t *t_nib = nib_base + (size_t)token * (dim >> 1);
@@ -523,39 +831,26 @@ static float *qwen_hetero_forward(int token, int pos, int skip_logits) {
 
     const float inv_sqrt_hd = 1.0f / sqrtf((float)g_head_dim);
 
-    // 2. Transformer layers
     for (uint32_t l = 0; l < g_cfg.layers; l++) {
         rmsnorm_neon(g_st_xb, g_st_x, g_w_rms_att + (size_t)l * dim, dim);
 
         size_t loff = (size_t)l * g_cfg.seq_len * g_kv_dim;
         size_t kv_off = loff + (size_t)pos * g_kv_dim;
-
-        // Batch Q, K, V projections into a single GPU CB + parallel CPU P-core dispatch
-        float *out_q = g_st_out;
-        float *out_k = g_st_out + dim;
-        float *out_v = g_st_out + dim + g_kv_dim;
-        MatTask qkv_tasks[3] = {
-            {out_q, 0,                             g_w_wq + (size_t)l * g_sz_wq_blk, dim, dim},
-            {out_k, (size_t)dim * 4,               g_w_wk + (size_t)l * g_sz_wk_blk, dim, g_kv_dim},
-            {out_v, (size_t)(dim + g_kv_dim) * 4,  g_w_wv + (size_t)l * g_sz_wk_blk, dim, g_kv_dim},
-        };
-        matmul_q4_hetero_batch(qkv_tasks, 3, g_st_xb, dim);
-
-        memcpy(g_st_q, out_q, (size_t)dim * sizeof(float));
         float *k_pos = g_st_k_cache + kv_off;
         float *v_pos = g_st_v_cache + kv_off;
-        memcpy(k_pos, out_k, (size_t)g_kv_dim * sizeof(float));
-        memcpy(v_pos, out_v, (size_t)g_kv_dim * sizeof(float));
+
+        matmul_q4_cpu_only(g_st_q, g_st_xb, g_w_wq + (size_t)l * g_sz_wq_blk, dim, dim);
+        matmul_q4_cpu_only(k_pos,  g_st_xb, g_w_wk + (size_t)l * g_sz_wk_blk, dim, g_kv_dim);
+        matmul_q4_cpu_only(v_pos,  g_st_xb, g_w_wv + (size_t)l * g_sz_wk_blk, dim, g_kv_dim);
 
         if (g_cfg.qkv_bias) {
             vec_add(g_st_q, g_w_bq + (size_t)l * dim, dim);
-            vec_add(k_pos, g_w_bk + (size_t)l * g_kv_dim, g_kv_dim);
-            vec_add(v_pos, g_w_bv + (size_t)l * g_kv_dim, g_kv_dim);
+            vec_add(k_pos,  g_w_bk + (size_t)l * g_kv_dim, g_kv_dim);
+            vec_add(v_pos,  g_w_bv + (size_t)l * g_kv_dim, g_kv_dim);
         }
 
-        apply_rope(g_st_q, k_pos, (uint32_t)pos);
+        apply_rope_cpu(g_st_q, k_pos, (uint32_t)pos);
 
-        // Causal GQA
         for (uint32_t h = 0; h < g_cfg.heads; h++) {
             const float *qh = g_st_q + (size_t)h * g_head_dim;
             float *att = g_st_att + (size_t)h * g_cfg.seq_len;
@@ -579,39 +874,248 @@ static float *qwen_hetero_forward(int token, int pos, int skip_logits) {
             }
         }
 
-        // Output projection
-        MatTask wo_task = {g_st_out, 0, g_w_wo + (size_t)l * g_sz_wq_blk, dim, dim};
-        matmul_q4_hetero_batch(&wo_task, 1, g_st_xb, dim);
-        vec_add(g_st_x, g_st_out, dim);
+        matmul_q4_cpu_only(g_st_xb2, g_st_xb, g_w_wo + (size_t)l * g_sz_wq_blk, dim, dim);
+        vec_add(g_st_x, g_st_xb2, dim);
 
-        // FFN RMSNorm + SwiGLU batched W1/W3
         rmsnorm_neon(g_st_xb, g_st_x, g_w_rms_ffn + (size_t)l * dim, dim);
-        MatTask ffn_in[2] = {
-            {g_st_out,          0,                   g_w_w1 + (size_t)l * g_sz_w1_blk, dim, hidden},
-            {g_st_out + hidden, (size_t)hidden * 4,  g_w_w3 + (size_t)l * g_sz_w1_blk, dim, hidden},
-        };
-        matmul_q4_hetero_batch(ffn_in, 2, g_st_xb, dim);
-        const float *hb_src = g_st_out;
-        const float *hb2_src = g_st_out + hidden;
+        matmul_q4_cpu_only(g_st_hb,  g_st_xb, g_w_w1 + (size_t)l * g_sz_w1_blk, dim, hidden);
+        matmul_q4_cpu_only(g_st_hb2, g_st_xb, g_w_w3 + (size_t)l * g_sz_w1_blk, dim, hidden);
         for (uint32_t i = 0; i < hidden; i++) {
-            float v = hb_src[i];
-            g_st_hb[i] = (v / (1.0f + expf(-v))) * hb2_src[i];
+            float v = g_st_hb[i];
+            g_st_hb[i] = (v / (1.0f + expf(-v))) * g_st_hb2[i];
         }
 
-        // Down projection W2
-        MatTask w2_task = {g_st_out, 0, g_w_w2 + (size_t)l * g_sz_w2_blk, hidden, dim};
-        matmul_q4_hetero_batch(&w2_task, 1, g_st_hb, hidden);
-        vec_add(g_st_x, g_st_out, dim);
+        matmul_q4_cpu_only(g_st_xb2, g_st_hb, g_w_w2 + (size_t)l * g_sz_w2_blk, hidden, dim);
+        vec_add(g_st_x, g_st_xb2, dim);
     }
 
     if (!skip_logits) {
         rmsnorm_neon(g_st_x, g_st_x, g_w_rms_final, dim);
-        MatTask cls_task = {g_st_out, 0, g_w_wcls, dim, g_cfg.vocab};
-        matmul_q4_hetero_batch(&cls_task, 1, g_st_x, dim);
-        memcpy(g_st_logits, g_st_out, (size_t)g_cfg.vocab * sizeof(float));
+        matmul_q4_cpu_only(g_st_logits, g_st_x, g_w_wcls, dim, g_cfg.vocab);
+    }
+    return g_st_logits;
+}
+
+// ============================================================================
+// Single-Command-Buffer Metal GPU + Optional LM-Head CPU Co-Execution
+// ============================================================================
+
+static inline void encode_matmul_q4(
+    id<MTLComputeCommandEncoder> enc,
+    const uint8_t *q4_blk,
+    uint32_t n_in,
+    uint32_t total_rows,
+    uint32_t compute_rows,
+    id<MTLBuffer> out_buf,
+    size_t out_off,
+    const float *bias_ptr,
+    uint32_t flags
+) {
+    size_t qw_off = (size_t)(q4_blk - g_model_buf);
+    size_t ws_off = qw_off + (size_t)total_rows * (n_in >> 1);
+    size_t b_off = bias_ptr ? (size_t)((const uint8_t *)bias_ptr - g_model_buf) : 0;
+
+    [enc setComputePipelineState:g_pso_matmul];
+    [enc setBuffer:g_buf_weights offset:qw_off atIndex:0];
+    [enc setBuffer:g_buf_weights offset:ws_off atIndex:1];
+    [enc setBuffer:g_buf_qx      offset:0      atIndex:2];
+    [enc setBuffer:out_buf       offset:out_off atIndex:3];
+    [enc setBuffer:g_buf_x_scale offset:0      atIndex:4];
+    [enc setBytes:&n_in         length:4 atIndex:5];
+    [enc setBytes:&compute_rows length:4 atIndex:6];
+    [enc setBuffer:g_buf_weights offset:b_off  atIndex:7];
+    [enc setBytes:&flags        length:4 atIndex:8];
+
+    uint32_t n_tg = (compute_rows + 7u) >> 3; // 8 rows per threadgroup (2 simdgroups * 4 rows)
+    [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+
+static float *qwen_metal_forward(int token, int pos, int skip_logits) {
+  @autoreleasepool {
+    uint32_t dim = g_cfg.dim;
+    uint32_t hidden = g_cfg.hidden;
+    uint32_t u_tok = (uint32_t)token;
+    uint32_t u_pos = (uint32_t)pos;
+    float inv_sqrt_hd = 1.0f / sqrtf((float)g_head_dim);
+
+    // Split LM Head across Metal GPU + 4 ARM64 CPU cores when 0 < gpu_pct < 100
+    int split_lm_head = (!skip_logits && g_gpu_pct < 100 && g_gpu_pct > 0);
+
+    id<MTLCommandBuffer> cb = [g_mtl_queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+    // 1. Dequantize token embedding -> g_buf_x
+    size_t emb_nib_off = (size_t)(g_w_tok_emb - g_model_buf);
+    size_t emb_sc_off  = emb_nib_off + (size_t)g_cfg.vocab * (dim >> 1);
+    [enc setComputePipelineState:g_pso_dequant];
+    [enc setBuffer:g_buf_weights offset:emb_nib_off atIndex:0];
+    [enc setBuffer:g_buf_weights offset:emb_sc_off  atIndex:1];
+    [enc setBuffer:g_buf_x       offset:0           atIndex:2];
+    [enc setBytes:&u_tok length:4 atIndex:3];
+    [enc setBytes:&dim   length:4 atIndex:4];
+    uint32_t n_emb_groups = dim >> 5;
+    uint32_t emb_tg = n_emb_groups < 256u ? n_emb_groups : 256u;
+    [enc dispatchThreads:MTLSizeMake(n_emb_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(emb_tg, 1, 1)];
+
+    // 2. All Transformer layers inside ONE Command Buffer (zero CPU<->GPU sync!)
+    for (uint32_t l = 0; l < g_cfg.layers; l++) {
+        size_t rms_att_off = (size_t)((const uint8_t *)(g_w_rms_att + (size_t)l * dim) - g_model_buf);
+        [enc setComputePipelineState:g_pso_rmsnorm_q];
+        [enc setBuffer:g_buf_x       offset:0           atIndex:0];
+        [enc setBuffer:g_buf_weights offset:rms_att_off atIndex:1];
+        [enc setBuffer:g_buf_xb      offset:0           atIndex:2];
+        [enc setBuffer:g_buf_qx      offset:0           atIndex:3];
+        [enc setBuffer:g_buf_x_scale offset:0           atIndex:4];
+        [enc setBytes:&dim           length:4           atIndex:5];
+        [enc setBytes:&g_cfg.rms_eps length:4           atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        size_t loff = (size_t)l * g_cfg.seq_len * g_kv_dim;
+        size_t kv_off_bytes = (loff + (size_t)u_pos * g_kv_dim) * sizeof(float);
+        uint32_t qkv_flags = g_cfg.qkv_bias ? 1u : 0u;
+
+        encode_matmul_q4(enc, g_w_wq + (size_t)l * g_sz_wq_blk, dim, dim, dim,
+                         g_buf_q, 0, g_cfg.qkv_bias ? (g_w_bq + (size_t)l * dim) : NULL, qkv_flags);
+        encode_matmul_q4(enc, g_w_wk + (size_t)l * g_sz_wk_blk, dim, g_kv_dim, g_kv_dim,
+                         g_buf_k_cache, kv_off_bytes, g_cfg.qkv_bias ? (g_w_bk + (size_t)l * g_kv_dim) : NULL, qkv_flags);
+        encode_matmul_q4(enc, g_w_wv + (size_t)l * g_sz_wk_blk, dim, g_kv_dim, g_kv_dim,
+                         g_buf_v_cache, kv_off_bytes, g_cfg.qkv_bias ? (g_w_bv + (size_t)l * g_kv_dim) : NULL, qkv_flags);
+
+        // RoPE
+        [enc setComputePipelineState:g_pso_rope];
+        [enc setBuffer:g_buf_q       offset:0            atIndex:0];
+        [enc setBuffer:g_buf_k_cache offset:kv_off_bytes atIndex:1];
+        [enc setBytes:&dim              length:4 atIndex:2];
+        [enc setBytes:&g_kv_dim         length:4 atIndex:3];
+        [enc setBytes:&g_head_dim       length:4 atIndex:4];
+        [enc setBytes:&u_pos            length:4 atIndex:5];
+        [enc setBytes:&g_cfg.rope_theta length:4 atIndex:6];
+        uint32_t half_dim = dim >> 1;
+        uint32_t rope_tg = half_dim < 256u ? half_dim : 256u;
+        [enc dispatchThreads:MTLSizeMake(half_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(rope_tg, 1, 1)];
+
+        // Causal GQA (online softmax)
+        size_t loff_bytes = loff * sizeof(float);
+        [enc setComputePipelineState:g_pso_gqa];
+        [enc setBuffer:g_buf_q       offset:0          atIndex:0];
+        [enc setBuffer:g_buf_k_cache offset:loff_bytes atIndex:1];
+        [enc setBuffer:g_buf_v_cache offset:loff_bytes atIndex:2];
+        [enc setBuffer:g_buf_xb      offset:0          atIndex:3];
+        [enc setBytes:&g_head_dim  length:4 atIndex:4];
+        [enc setBytes:&g_kv_dim    length:4 atIndex:5];
+        [enc setBytes:&g_kv_mul    length:4 atIndex:6];
+        [enc setBytes:&u_pos       length:4 atIndex:7];
+        [enc setBytes:&inv_sqrt_hd length:4 atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(g_cfg.heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        // Quantize xb -> qx, then fused Wo + residual add into x
+        [enc setComputePipelineState:g_pso_quant];
+        [enc setBuffer:g_buf_xb      offset:0 atIndex:0];
+        [enc setBuffer:g_buf_qx      offset:0 atIndex:1];
+        [enc setBuffer:g_buf_x_scale offset:0 atIndex:2];
+        [enc setBytes:&dim           length:4 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        encode_matmul_q4(enc, g_w_wo + (size_t)l * g_sz_wq_blk, dim, dim, dim, g_buf_x, 0, NULL, 2u);
+
+        // FFN RMSNorm + quant
+        size_t rms_ffn_off = (size_t)((const uint8_t *)(g_w_rms_ffn + (size_t)l * dim) - g_model_buf);
+        [enc setComputePipelineState:g_pso_rmsnorm_q];
+        [enc setBuffer:g_buf_x       offset:0           atIndex:0];
+        [enc setBuffer:g_buf_weights offset:rms_ffn_off atIndex:1];
+        [enc setBuffer:g_buf_xb      offset:0           atIndex:2];
+        [enc setBuffer:g_buf_qx      offset:0           atIndex:3];
+        [enc setBuffer:g_buf_x_scale offset:0           atIndex:4];
+        [enc setBytes:&dim           length:4           atIndex:5];
+        [enc setBytes:&g_cfg.rms_eps length:4           atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        // SwiGLU W1 & W3
+        encode_matmul_q4(enc, g_w_w1 + (size_t)l * g_sz_w1_blk, dim, hidden, hidden, g_buf_hb,  0, NULL, 0u);
+        encode_matmul_q4(enc, g_w_w3 + (size_t)l * g_sz_w1_blk, dim, hidden, hidden, g_buf_hb2, 0, NULL, 0u);
+
+        // Fused SiLU(hb)*hb2 + quantize -> qx
+        [enc setComputePipelineState:g_pso_swiglu_q];
+        [enc setBuffer:g_buf_hb      offset:0 atIndex:0];
+        [enc setBuffer:g_buf_hb2     offset:0 atIndex:1];
+        [enc setBuffer:g_buf_qx      offset:0 atIndex:2];
+        [enc setBuffer:g_buf_x_scale offset:0 atIndex:3];
+        [enc setBytes:&hidden        length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        // Fused Down projection W2 + residual add into x
+        encode_matmul_q4(enc, g_w_w2 + (size_t)l * g_sz_w2_blk, hidden, dim, dim, g_buf_x, 0, NULL, 2u);
+    }
+
+    if (!skip_logits) {
+        size_t rms_fin_off = (size_t)((const uint8_t *)g_w_rms_final - g_model_buf);
+        [enc setComputePipelineState:g_pso_rmsnorm_q];
+        [enc setBuffer:g_buf_x       offset:0           atIndex:0];
+        [enc setBuffer:g_buf_weights offset:rms_fin_off atIndex:1];
+        [enc setBuffer:g_buf_xb      offset:0           atIndex:2];
+        [enc setBuffer:g_buf_qx      offset:0           atIndex:3];
+        [enc setBuffer:g_buf_x_scale offset:0           atIndex:4];
+        [enc setBytes:&dim           length:4           atIndex:5];
+        [enc setBytes:&g_cfg.rms_eps length:4           atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        if (!split_lm_head) {
+            encode_matmul_q4(enc, g_w_wcls, dim, g_cfg.vocab, g_cfg.vocab, g_buf_logits, 0, NULL, 0u);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        } else {
+            // Finish layers + final RMSNorm first so g_st_qx & g_st_x_scale are ready for CPU
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            uint32_t gpu_rows = (g_cfg.vocab * (uint32_t)g_gpu_pct) / 100u;
+            id<MTLCommandBuffer> cb2 = [g_mtl_queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+            encode_matmul_q4(enc2, g_w_wcls, dim, g_cfg.vocab, gpu_rows, g_buf_logits, 0, NULL, 0u);
+            [enc2 endEncoding];
+            [cb2 commit];
+
+            if (gpu_rows < g_cfg.vocab) {
+                const uint8_t *qw = g_w_wcls;
+                const float *ws = (const float *)(qw + (size_t)g_cfg.vocab * (dim >> 1));
+                g_cpu_jobs[0] = (CpuMatJob){
+                    g_st_logits, g_st_qx, qw, ws, g_st_x_scale[0], dim, gpu_rows, g_cfg.vocab
+                };
+                dispatch_cpu_jobs(1);
+            }
+            [cb2 waitUntilCompleted];
+        }
+    } else {
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
     }
     return g_st_logits;
   }
+}
+
+static float *qwen_hetero_forward(int token, int pos, int skip_logits) {
+    if (pos < 0) pos = 0;
+    if ((uint32_t)pos >= g_cfg.seq_len) pos = (int)g_cfg.seq_len - 1;
+    if (g_gpu_available && g_gpu_pct > 0 && g_buf_weights != nil) {
+        return qwen_metal_forward(token, pos, skip_logits);
+    }
+    return qwen_cpu_forward(token, pos, skip_logits);
+}
+
+static id<MTLBuffer> alloc_shared_buf(size_t bytes, void **out_ptr) {
+    if (g_gpu_available && g_mtl_dev != nil) {
+        id<MTLBuffer> buf = [g_mtl_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (buf != nil) {
+            *out_ptr = [buf contents];
+            memset(*out_ptr, 0, bytes);
+            return buf;
+        }
+    }
+    *out_ptr = calloc(1, bytes);
+    return nil;
 }
 
 int spes_load(const char *model_path) {
@@ -705,33 +1209,22 @@ int spes_load(const char *model_path) {
     }
 
     size_t max_qx = (dim > hidden ? dim : hidden) + 64;
-    size_t max_out = vocab;
-    if (2 * hidden > max_out) max_out = 2 * hidden;
-    if (dim + 2 * (size_t)g_kv_dim > max_out) max_out = dim + 2 * (size_t)g_kv_dim;
-
-    if (g_gpu_available && g_mtl_dev != nil) {
-        g_buf_qx = [g_mtl_dev newBufferWithLength:max_qx options:MTLResourceStorageModeShared];
-        g_buf_out = [g_mtl_dev newBufferWithLength:max_out * sizeof(float) options:MTLResourceStorageModeShared];
-        g_st_qx = (int8_t *)[g_buf_qx contents];
-        g_st_out = (float *)[g_buf_out contents];
-    } else {
-        g_st_qx = (int8_t *)calloc(max_qx, 1);
-        g_st_out = (float *)calloc(max_out, sizeof(float));
-    }
-
-    g_st_x = (float *)calloc(dim, sizeof(float));
-    g_st_xb = (float *)calloc(dim, sizeof(float));
-    g_st_xb2 = (float *)calloc(dim, sizeof(float));
-    g_st_hb = (float *)calloc(hidden, sizeof(float));
-    g_st_hb2 = (float *)calloc(hidden, sizeof(float));
-    g_st_q = (float *)calloc(dim, sizeof(float));
-    g_st_att = (float *)calloc((size_t)g_cfg.heads * g_cfg.seq_len, sizeof(float));
-    g_st_logits = (float *)calloc(vocab, sizeof(float));
-
     size_t kv_elems = layers * g_cfg.seq_len * g_kv_dim;
     g_sz_kv_bytes = kv_elems * sizeof(float);
-    g_st_k_cache = (float *)calloc(kv_elems, sizeof(float));
-    g_st_v_cache = (float *)calloc(kv_elems, sizeof(float));
+
+    g_buf_x       = alloc_shared_buf(dim * sizeof(float),    (void **)&g_st_x);
+    g_buf_xb      = alloc_shared_buf(dim * sizeof(float),    (void **)&g_st_xb);
+    g_buf_hb      = alloc_shared_buf(hidden * sizeof(float), (void **)&g_st_hb);
+    g_buf_hb2     = alloc_shared_buf(hidden * sizeof(float), (void **)&g_st_hb2);
+    g_buf_q       = alloc_shared_buf(dim * sizeof(float),    (void **)&g_st_q);
+    g_buf_qx      = alloc_shared_buf(max_qx,                 (void **)&g_st_qx);
+    g_buf_x_scale = alloc_shared_buf(16,                     (void **)&g_st_x_scale);
+    g_buf_logits  = alloc_shared_buf(vocab * sizeof(float),  (void **)&g_st_logits);
+    g_buf_k_cache = alloc_shared_buf(g_sz_kv_bytes,          (void **)&g_st_k_cache);
+    g_buf_v_cache = alloc_shared_buf(g_sz_kv_bytes,          (void **)&g_st_v_cache);
+
+    g_st_xb2 = (float *)calloc(dim, sizeof(float));
+    g_st_att = (float *)calloc((size_t)g_cfg.heads * g_cfg.seq_len, sizeof(float));
 
     pool_start();
     return 0;
@@ -829,42 +1322,33 @@ int spes_sample(const int *recent, int n_recent, float rep_pen, float temp) {
     return top_ids[15];
 }
 
+static void free_shared_buf(id<MTLBuffer> *buf, void **ptr) {
+    if (*buf != nil) {
+        [*buf release];
+        *buf = nil;
+        *ptr = NULL;
+    } else if (*ptr) {
+        free(*ptr);
+        *ptr = NULL;
+    }
+}
+
 void spes_free(void) {
     pool_shutdown();
-    if (g_buf_weights != nil) {
-        [g_buf_weights release];
-        g_buf_weights = nil;
-        g_model_buf = NULL;
-    } else if (g_model_buf) {
-        free(g_model_buf);
-        g_model_buf = NULL;
-    }
-    if (g_buf_qx != nil) {
-        [g_buf_qx release];
-        g_buf_qx = nil;
-        g_st_qx = NULL;
-    } else {
-        free(g_st_qx);
-        g_st_qx = NULL;
-    }
-    if (g_buf_out != nil) {
-        [g_buf_out release];
-        g_buf_out = nil;
-        g_st_out = NULL;
-    } else {
-        free(g_st_out);
-        g_st_out = NULL;
-    }
-    free(g_st_x); g_st_x = NULL;
-    free(g_st_xb); g_st_xb = NULL;
+    free_shared_buf(&g_buf_weights, (void **)&g_model_buf);
+    free_shared_buf(&g_buf_x,       (void **)&g_st_x);
+    free_shared_buf(&g_buf_xb,      (void **)&g_st_xb);
+    free_shared_buf(&g_buf_hb,      (void **)&g_st_hb);
+    free_shared_buf(&g_buf_hb2,     (void **)&g_st_hb2);
+    free_shared_buf(&g_buf_q,       (void **)&g_st_q);
+    free_shared_buf(&g_buf_qx,      (void **)&g_st_qx);
+    free_shared_buf(&g_buf_x_scale, (void **)&g_st_x_scale);
+    free_shared_buf(&g_buf_logits,  (void **)&g_st_logits);
+    free_shared_buf(&g_buf_k_cache, (void **)&g_st_k_cache);
+    free_shared_buf(&g_buf_v_cache, (void **)&g_st_v_cache);
+
     free(g_st_xb2); g_st_xb2 = NULL;
-    free(g_st_hb); g_st_hb = NULL;
-    free(g_st_hb2); g_st_hb2 = NULL;
-    free(g_st_q); g_st_q = NULL;
     free(g_st_att); g_st_att = NULL;
-    free(g_st_logits); g_st_logits = NULL;
-    free(g_st_k_cache); g_st_k_cache = NULL;
-    free(g_st_v_cache); g_st_v_cache = NULL;
     g_cfg.vocab = 0;
     g_sz_kv_bytes = 0;
 }
