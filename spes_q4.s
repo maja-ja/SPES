@@ -13,6 +13,7 @@
 .global _spes_load
 .global _spes_reset_kv
 .global _spes_forward
+.global _spes_forward_kv
 .global _spes_generate
 .global _spes_vocab_size
 .global _spes_seq_len
@@ -174,12 +175,71 @@ dot_f32_neon:
     ret
 
 // dot_q4_sdot(x0=uint8* nibbles, x1=int8* qx, x2=float* scales, w3=n) -> s0
-// 32 4-bit weights (16 bytes) + 1 fp32 group scale -> Hardware SDOT!
+// 4x unrolled (128 weights/iter) + L1 prefetch + vector addp/scvtf/fmla, with 32-weight tail!
 dot_q4_sdot:
     movi v28.16b, #0x0F
     movi v29.16b, #8
+    movi v24.4s, #0
     fmov s7, wzr
+    cmp  w3, #128
+    b.lt 2f
 1:
+    prfm pldl1keep, [x0, #256]
+    prfm pldl1keep, [x1, #512]
+    ldp  q4, q5, [x0], #32
+    ldp  q6, q7, [x0], #32
+    ldp  q16, q17, [x1], #32
+    ldp  q18, q19, [x1], #32
+    ldp  q20, q21, [x1], #32
+    ldp  q22, q23, [x1], #32
+
+    and  v25.16b, v4.16b, v28.16b
+    ushr v26.16b, v4.16b, #4
+    sub  v25.16b, v25.16b, v29.16b
+    sub  v26.16b, v26.16b, v29.16b
+    movi v0.4s, #0
+    sdot v0.4s, v25.16b, v16.16b
+    sdot v0.4s, v26.16b, v17.16b
+
+    and  v27.16b, v5.16b, v28.16b
+    ushr v30.16b, v5.16b, #4
+    sub  v27.16b, v27.16b, v29.16b
+    sub  v30.16b, v30.16b, v29.16b
+    movi v1.4s, #0
+    sdot v1.4s, v27.16b, v18.16b
+    sdot v1.4s, v30.16b, v19.16b
+
+    and  v25.16b, v6.16b, v28.16b
+    ushr v26.16b, v6.16b, #4
+    sub  v25.16b, v25.16b, v29.16b
+    sub  v26.16b, v26.16b, v29.16b
+    movi v2.4s, #0
+    sdot v2.4s, v25.16b, v20.16b
+    sdot v2.4s, v26.16b, v21.16b
+
+    and  v27.16b, v7.16b, v28.16b
+    ushr v30.16b, v7.16b, #4
+    sub  v27.16b, v27.16b, v29.16b
+    sub  v30.16b, v30.16b, v29.16b
+    movi v3.4s, #0
+    sdot v3.4s, v27.16b, v22.16b
+    sdot v3.4s, v30.16b, v23.16b
+
+    addp v0.4s, v0.4s, v1.4s
+    addp v2.4s, v2.4s, v3.4s
+    addp v0.4s, v0.4s, v2.4s
+    scvtf v0.4s, v0.4s
+    ldr  q1, [x2], #16
+    fmla v24.4s, v0.4s, v1.4s
+
+    sub  w3, w3, #128
+    cmp  w3, #128
+    b.ge 1b
+    faddp v24.4s, v24.4s, v24.4s
+    faddp s7, v24.2s
+2:
+    cbz  w3, 4f
+3:
     ld1  {v4.16b}, [x0], #16
     and  v5.16b, v4.16b, v28.16b
     ushr v6.16b, v4.16b, #4
@@ -194,7 +254,8 @@ dot_q4_sdot:
     ldr  s1, [x2], #4
     fmadd s7, s0, s1, s7
     subs w3, w3, #32
-    b.gt 1b
+    b.gt 3b
+4:
     fmov s0, s7
     ret
 
@@ -786,14 +847,15 @@ apply_rope:
     ldp  x29, x30, [sp], #96
     ret
 
-// qwen_forward(w0=token, w1=pos) -> x0=st_logits
+// qwen_forward(w0=token, w1=pos, w2=skip_logits) -> x0=st_logits
 qwen_forward:
-    stp  x29, x30, [sp, #-96]!
+    stp  x29, x30, [sp, #-112]!
     stp  x19, x20, [sp, #16]
     stp  x21, x22, [sp, #32]
     stp  x23, x24, [sp, #48]
     stp  x25, x26, [sp, #64]
     stp  d8,  d9,  [sp, #80]
+    str  w2,  [sp, #96]
     mov  x29, sp
 
     mov  w19, w0                        // token
@@ -1252,6 +1314,9 @@ silu_d:
     b    ly_loop
 
 ly_done:
+    ldr  w9, [sp, #96]
+    cbnz w9, qf_skip_logits
+
     // Final RMSNorm
     adrp x9, st_x@PAGE
     ldr  x0, [x9, st_x@PAGEOFF]
@@ -1273,6 +1338,7 @@ ly_done:
     ldr  w4, [x9, cfg_vocab@PAGEOFF]
     bl   matmul_q8
 
+qf_skip_logits:
     adrp x9, st_logits@PAGE
     ldr  x0, [x9, st_logits@PAGEOFF]
 
@@ -1281,7 +1347,7 @@ ly_done:
     ldp  x23, x24, [sp, #48]
     ldp  x21, x22, [sp, #32]
     ldp  x19, x20, [sp, #16]
-    ldp  x29, x30, [sp], #96
+    ldp  x29, x30, [sp], #112
     ret
 
 // ============================================================================
@@ -1603,6 +1669,7 @@ _spes_forward:
     stp  x19, x20, [sp, #16]
     mov  x29, sp
     mov  x19, x2
+    mov  w2, #0
     bl   qwen_forward
     mov  x20, x0
     cbz  x19, 1f
@@ -1633,6 +1700,16 @@ _spes_forward:
 3:
     ldp  x19, x20, [sp, #16]
     ldp  x29, x30, [sp], #32
+    ret
+
+// Fast prompt prefill: updates KV cache without computing LM head logits or argmax.
+_spes_forward_kv:
+    stp  x29, x30, [sp, #-16]!
+    mov  x29, sp
+    mov  w2, #1
+    bl   qwen_forward
+    mov  w0, #0
+    ldp  x29, x30, [sp], #16
     ret
 
 _spes_generate:

@@ -199,7 +199,7 @@ def main():
 
     formulas = load_formulas(DEFAULT_FORMULA_DB)
     tok = spes_qwen_chat.QwenBPE(TOK_PATH)
-    im_end = tok.added["<|im_end|>"]
+    im_end = tok.chat_eos_id()
 
     lib = ctypes.CDLL(lib_path)
     lib.spes_load.argtypes = [ctypes.c_char_p]

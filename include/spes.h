@@ -22,6 +22,9 @@ void spes_reset_kv(void);
  * Returns argmax next token ID (and writes raw logits if `out_logits != NULL`). */
 int spes_forward(int token, int pos, float *out_logits);
 
+/* Fast prompt prefill step: updates KV cache at `pos` without computing LM head logits. */
+int spes_forward_kv(int token, int pos);
+
 /* Generate `steps` tokens given `prompt[0..n_prompt-1]`, writing all tokens to `out_tokens`.
  * Returns number of tokens written. */
 int spes_generate(const int *prompt, int n_prompt, int steps, int *out_tokens);

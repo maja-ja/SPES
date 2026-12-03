@@ -8,17 +8,71 @@ Usage:
   python3 spes_qwen_chat.py "用繁體中文簡短解釋什麼是催化劑？" [max_new_tokens]
 """
 
+from __future__ import annotations
+
+import argparse
 import ctypes
 import json
 import os
 import sys
 import time
 
+import argparse
+
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
-LIB_PATH = os.path.join(ROOT_DIR, "build", "libspes_qwen.dylib")
-MODEL_DIR = os.path.join(ROOT_DIR, "data", "qwen05")
-SPQ9_PATH = os.path.join(MODEL_DIR, "qwen05.spq9")
-TOK_PATH = os.path.join(MODEL_DIR, "tokenizer.json")
+LIB_Q4_PATH = os.path.join(ROOT_DIR, "build", "libspes_q4.dylib")
+LIB_Q8_PATH = os.path.join(ROOT_DIR, "build", "libspes_qwen.dylib")
+DEFAULT_TOK_PATH = os.path.join(ROOT_DIR, "data", "qwen05", "tokenizer.json")
+
+
+def resolve_spes_model(model_arg: str | None = None) -> tuple[str, str, str, str]:
+    """Return (lib_path, model_path, tok_path, label) for --model or best local model."""
+    data_dir = os.path.join(ROOT_DIR, "data")
+    candidates: list[str] = []
+    for dirpath, _, filenames in os.walk(data_dir, followlinks=True):
+        for fname in filenames:
+            if fname.endswith((".spq4", ".spq9")):
+                candidates.append(os.path.join(dirpath, fname))
+
+    def score(p: str) -> tuple[int, int]:
+        name = os.path.basename(p).lower()
+        if "8b" in name:
+            size_rank = 5
+        elif "7b" in name:
+            size_rank = 4
+        elif "3b" in name or "32" in name:
+            size_rank = 3
+        elif "15" in name or "1.5b" in name:
+            size_rank = 2
+        else:
+            size_rank = 1
+        fmt_rank = 2 if p.endswith(".spq4") else 1
+        return (size_rank, fmt_rank)
+
+    chosen: str | None = None
+    if model_arg:
+        if os.path.exists(model_arg):
+            chosen = os.path.abspath(model_arg)
+        else:
+            needle = model_arg.lower()
+            matched = [c for c in candidates if needle in os.path.basename(c).lower() or needle in os.path.basename(os.path.dirname(c)).lower()]
+            if matched:
+                matched.sort(key=score, reverse=True)
+                chosen = matched[0]
+    elif candidates:
+        candidates.sort(key=score, reverse=True)
+        chosen = candidates[0]
+
+    if not chosen:
+        chosen = os.path.join(data_dir, "qwen05", "qwen05.spq9")
+
+    is_q4 = chosen.endswith(".spq4")
+    lib_path = LIB_Q4_PATH if is_q4 else LIB_Q8_PATH
+    sibling_tok = os.path.join(os.path.dirname(chosen), "tokenizer.json")
+    tok_path = sibling_tok if os.path.exists(sibling_tok) else DEFAULT_TOK_PATH
+    fmt_tag = "4-bit Q4_0" if is_q4 else "INT8"
+    label = f"{os.path.basename(chosen)} ({fmt_tag})"
+    return lib_path, chosen, tok_path, label
 
 
 def bytes_to_unicode():
@@ -98,7 +152,24 @@ class QwenBPE:
                 ids.append(tid)
         return ids
 
+    def chat_eos_id(self) -> int:
+        for tok in ("<|im_end|>", "<|eot_id|>", "<|end_of_text|>"):
+            if tok in self.added:
+                return self.added[tok]
+        return 151645
+
     def encode_chat(self, user_prompt: str, system: str = "你是一個精準簡潔的繁體中文AI助理。") -> list[int]:
+        if "<|start_header_id|>" in self.added and "<|eot_id|>" in self.added:
+            bos = self.added.get("<|begin_of_text|>", 128000)
+            sh = self.added["<|start_header_id|>"]
+            eh = self.added["<|end_header_id|>"]
+            eot = self.added["<|eot_id|>"]
+            nl2 = self.encode_text("\n\n")
+            return (
+                [bos, sh] + self.encode_text("system") + [eh] + nl2 + self.encode_text(system) + [eot]
+                + [sh] + self.encode_text("user") + [eh] + nl2 + self.encode_text(user_prompt) + [eot]
+                + [sh] + self.encode_text("assistant") + [eh] + nl2
+            )
         im_start = self.added["<|im_start|>"]
         im_end = self.added["<|im_end|>"]
         nl = self.encode_text("\n")
@@ -128,10 +199,15 @@ def run_turn(lib, tok, im_end, max_seq, prompt: str, max_new: int, rep_pen: floa
     print("SPES-Qwen: ", end="", flush=True)
 
     t_gen = time.perf_counter()
+    has_kv = hasattr(lib, "spes_forward_kv")
+    last_idx = len(prompt_ids) - 1
     for pos, tid in enumerate(prompt_ids):
         if pos >= max_seq - 1:
             break
-        lib.spes_forward(tid, pos, None)
+        if has_kv and pos < last_idx and pos < max_seq - 2:
+            lib.spes_forward_kv(tid, pos)
+        else:
+            lib.spes_forward(tid, pos, None)
 
     gen_ids = []
     pos = len(prompt_ids)
@@ -168,22 +244,31 @@ def run_turn(lib, tok, im_end, max_seq, prompt: str, max_new: int, rep_pen: floa
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a not in ("--greedy", "--repl")]
-    greedy = "--greedy" in sys.argv[1:]
-    repl = "--repl" in sys.argv[1:] or len(args) == 0
-    max_new = int(args[1]) if len(args) > 1 else 256
-    temp = 0.0 if greedy else 0.7
-    rep_pen = 1.0 if greedy else 1.18
+    parser = argparse.ArgumentParser(description="SPES-1 Pure ARM64 Qwen2.5 Chat Runner")
+    parser.add_argument("prompt", nargs="?", help="User prompt (omit for --repl)")
+    parser.add_argument("max_new", nargs="?", type=int, default=256, help="Max new tokens")
+    parser.add_argument("--model", help="Model name or .spq4/.spq9 path (default: auto-detect best)")
+    parser.add_argument("--greedy", action="store_true", help="Use greedy decoding (temp=0)")
+    parser.add_argument("--repl", action="store_true", help="Interactive REPL mode")
+    args = parser.parse_args()
 
-    tok = QwenBPE(TOK_PATH)
-    im_end = tok.added["<|im_end|>"]
+    repl = args.repl or args.prompt is None
+    temp = 0.0 if args.greedy else 0.7
+    rep_pen = 1.0 if args.greedy else 1.18
 
-    lib = ctypes.CDLL(LIB_PATH)
+    lib_path, model_path, tok_path, label = resolve_spes_model(args.model)
+    tok = QwenBPE(tok_path)
+    im_end = tok.chat_eos_id()
+
+    lib = ctypes.CDLL(lib_path)
     lib.spes_load.argtypes = [ctypes.c_char_p]
     lib.spes_load.restype = ctypes.c_int
     lib.spes_seq_len.restype = ctypes.c_int
     lib.spes_forward.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
     lib.spes_forward.restype = ctypes.c_int
+    if hasattr(lib, "spes_forward_kv"):
+        lib.spes_forward_kv.argtypes = [ctypes.c_int, ctypes.c_int]
+        lib.spes_forward_kv.restype = ctypes.c_int
     lib.spes_sample.argtypes = [
         ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_float, ctypes.c_float
     ]
@@ -192,11 +277,11 @@ def main():
     lib.spes_free.argtypes = []
 
     t0 = time.perf_counter()
-    rc = lib.spes_load(SPQ9_PATH.encode("utf-8"))
-    assert rc == 0, f"spes_load failed: {rc}"
+    rc = lib.spes_load(model_path.encode("utf-8"))
+    assert rc == 0, f"spes_load failed ({rc}): {model_path}"
     max_seq = lib.spes_seq_len()
-    print(f"=== SPES-Qwen (Pure ARM64 SDOT + 4-P-Core Lock-Free Pool | seq_len={max_seq}) ===")
-    print(f"Loaded Qwen2.5-0.5B INT8 in {(time.perf_counter()-t0)*1000:.0f} ms")
+    print(f"=== SPES-1 (Pure ARM64 SDOT + 4-P-Core Lock-Free Pool | seq_len={max_seq}) ===")
+    print(f"Loaded {label} in {(time.perf_counter()-t0)*1000:.0f} ms")
 
     if repl:
         print("Interactive mode — type your question (or 'quit' to exit).\n")
@@ -205,13 +290,12 @@ def main():
                 q = input("You> ").strip()
                 if not q or q.lower() in ("quit", "exit", "/quit"):
                     break
-                run_turn(lib, tok, im_end, max_seq, q, max_new, rep_pen, temp)
+                run_turn(lib, tok, im_end, max_seq, q, args.max_new, rep_pen, temp)
         except (EOFError, KeyboardInterrupt):
             print()
     else:
-        prompt = args[0]
-        print(f"User: {prompt}")
-        run_turn(lib, tok, im_end, max_seq, prompt, max_new, rep_pen, temp)
+        print(f"User: {args.prompt}")
+        run_turn(lib, tok, im_end, max_seq, args.prompt, args.max_new, rep_pen, temp)
 
     lib.spes_free()
 

@@ -67,21 +67,6 @@ PASS_B_SYSTEM = (
 )
 
 
-class OpenBookSplitBrain(SpesLocalBrain):
-    """複用 SpesLocalBrain 原生模型連線，以自訂拆題系統提示詞執行本地推論。"""
-
-    # 函式功能：以指定系統提示詞對單題拆解輸入執行本地自回歸生成。
-    # 邏輯原因：沿用已載入的 KV cache 與動態連結庫，避免重複載入權重。
-    def generate_with_system(self, system_prompt: str, user_prompt: str) -> tuple[str, float]:
-        self.lib.spes_reset_kv()
-        prompt_ids = self.tok.encode_chat(user_prompt, system=system_prompt)
-        started = time.perf_counter()
-        self._prefill(prompt_ids)
-        gen_ids = self._decode(len(prompt_ids))
-        elapsed = time.perf_counter() - started
-        return self.tok.decode(gen_ids).strip(), elapsed
-
-
 # 函式功能：解析固定前綴標籤行並驗證是否齊備指定標籤集。
 # 邏輯原因：切分少標籤數的小段輸出可大幅提高本地模型遵循格式率。
 def parse_required_tags(raw_text: str, required: tuple[str, ...]) -> dict[str, str] | None:
@@ -166,7 +151,7 @@ def assemble_step(step_title: str, pass_a: dict[str, str], pass_b: dict[str, str
 # 函式功能：以重試機制執行單一 Pass（Pass A 或 Pass B）並解析標籤。
 # 邏輯原因：將重試與日誌列印抽成單一小函式，保持主流程淺層清晰。
 def run_tagged_pass(
-    brain: OpenBookSplitBrain,
+    brain: SpesLocalBrain,
     system_prompt: str,
     user_prompt: str,
     required: tuple[str, ...],
@@ -223,7 +208,7 @@ def load_container(output_path: Path) -> dict[str, Any]:
 # 函式功能：對單題依序產出兩關「Pass A 記號選項 ＋ Pass B 開書知識卡」。
 # 邏輯原因：分關產出使小型量化模型穩定對齊題意與標準答案。
 def split_single_question(
-    brain: OpenBookSplitBrain,
+    brain: SpesLocalBrain,
     record: dict[str, Any],
     worked_steps: list[str],
     debug: bool = False,
@@ -285,7 +270,7 @@ def main() -> int:
         return 0
 
     solutions = json.loads(Path(args.solutions).read_text(encoding="utf-8")) if Path(args.solutions).is_file() else {}
-    brain = OpenBookSplitBrain(model_arg=args.model, max_new_tokens=280, temperature=0.2)
+    brain = SpesLocalBrain(model_arg=args.model, max_new_tokens=280, temperature=0.2)
     added = 0
     try:
         for row in targets:
