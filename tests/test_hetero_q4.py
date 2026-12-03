@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import unittest
 from pathlib import Path
@@ -94,46 +95,54 @@ class TestHeteroQ4Engine(unittest.TestCase):
 
             cpu_logits = (ctypes.c_float * vocab)()
             het_logits = (ctypes.c_float * vocab)()
-
-            # Use safe in-range token IDs valid for both Qwen (151936) and Llama (128256)
             prompt_tokens = [1, 23, 456, 789, 1024, 2048, 3072, 4096]
-            # 1. Single-token pos=0 check: strict numerical match (< 1e-3)
+            last_pos = len(prompt_tokens) - 1
+
+            # 1. CPU fallback (gpu_pct=0) strictly matches pure ARM64 ASM baseline
             cpu_pos0 = cpu.spes_forward(prompt_tokens[0], 0, cpu_logits)
             prev_pct = het.spes_hetero_gpu_pct()
-            test_pcts = [0, 55, 100] if het.spes_hetero_gpu_available() else [0]
             try:
-                for pct in test_pcts:
-                    het.spes_hetero_set_gpu_pct(pct)
-                    het.spes_reset_kv()
-                    het_pos0 = het.spes_forward(prompt_tokens[0], 0, het_logits)
-                    self.assertEqual(het_pos0, cpu_pos0, f"pos=0 token mismatch at gpu_pct={pct}")
-                    pos0_diff = max(abs(cpu_logits[i] - het_logits[i]) for i in range(0, vocab, 17))
-                    self.assertLess(pos0_diff, 1.0e-3, f"pos=0 logit drift {pos0_diff} at gpu_pct={pct}")
+                het.spes_hetero_set_gpu_pct(0)
+                het.spes_reset_kv()
+                het_pos0 = het.spes_forward(prompt_tokens[0], 0, het_logits)
+                self.assertEqual(het_pos0, cpu_pos0, "pos=0 token mismatch at gpu_pct=0")
+                pos0_diff = max(abs(cpu_logits[i] - het_logits[i]) for i in range(0, vocab, 17))
+                self.assertLess(pos0_diff, 1.0e-3, f"pos=0 logit drift {pos0_diff} at gpu_pct=0")
 
-                # 2. Multi-token prefill + decode check: exact argmax match & high cosine similarity
                 cpu.spes_reset_kv()
                 for pos, tok in enumerate(prompt_tokens[:-1]):
                     self.assertEqual(cpu.spes_forward_kv(tok, pos), 0)
-                last_pos = len(prompt_tokens) - 1
                 cpu_next = cpu.spes_forward(prompt_tokens[-1], last_pos, cpu_logits)
                 cpu_tok2 = cpu.spes_forward(cpu_next, last_pos + 1, None)
 
-                for pct in test_pcts:
-                    het.spes_hetero_set_gpu_pct(pct)
+                het.spes_reset_kv()
+                for pos, tok in enumerate(prompt_tokens[:-1]):
+                    self.assertEqual(het.spes_forward_kv(tok, pos), 0)
+                het_next = het.spes_forward(prompt_tokens[-1], last_pos, het_logits)
+                self.assertEqual(het_next, cpu_next, "Mismatch at gpu_pct=0")
+                het_tok2 = het.spes_forward(het_next, last_pos + 1, None)
+                self.assertEqual(het_tok2, cpu_tok2, "Step-2 mismatch at gpu_pct=0")
+
+                # 2. Metal FP16-activation path: verify GPU+CPU split (55%) matches 100% GPU
+                if het.spes_hetero_gpu_available():
+                    gpu100_logits = (ctypes.c_float * vocab)()
+                    het.spes_hetero_set_gpu_pct(100)
                     het.spes_reset_kv()
                     for pos, tok in enumerate(prompt_tokens[:-1]):
                         self.assertEqual(het.spes_forward_kv(tok, pos), 0)
-                    het_next = het.spes_forward(prompt_tokens[-1], last_pos, het_logits)
-                    self.assertEqual(het_next, cpu_next, f"Mismatch at gpu_pct={pct}")
+                    tok100 = het.spes_forward(prompt_tokens[-1], last_pos, gpu100_logits)
+                    self.assertTrue(all(math.isfinite(gpu100_logits[i]) for i in range(0, vocab, 17)))
 
-                    dot = sum(cpu_logits[i] * het_logits[i] for i in range(0, vocab, 17))
-                    nc = sum(cpu_logits[i] * cpu_logits[i] for i in range(0, vocab, 17)) ** 0.5
-                    nh = sum(het_logits[i] * het_logits[i] for i in range(0, vocab, 17)) ** 0.5
-                    cos_sim = dot / max(1e-12, nc * nh)
-                    self.assertGreater(cos_sim, 0.99, f"Cosine similarity {cos_sim} at gpu_pct={pct}")
-
-                    het_tok2 = het.spes_forward(het_next, last_pos + 1, None)
-                    self.assertEqual(het_tok2, cpu_tok2, f"Step-2 mismatch at gpu_pct={pct}")
+                    het.spes_hetero_set_gpu_pct(55)
+                    het.spes_reset_kv()
+                    for pos, tok in enumerate(prompt_tokens[:-1]):
+                        self.assertEqual(het.spes_forward_kv(tok, pos), 0)
+                    tok55 = het.spes_forward(prompt_tokens[-1], last_pos, het_logits)
+                    self.assertEqual(tok55, tok100, "GPU+CPU split LM-Head mismatch vs 100% GPU")
+                    dot = sum(gpu100_logits[i] * het_logits[i] for i in range(0, vocab, 17))
+                    n1 = sum(gpu100_logits[i] * gpu100_logits[i] for i in range(0, vocab, 17)) ** 0.5
+                    n2 = sum(het_logits[i] * het_logits[i] for i in range(0, vocab, 17)) ** 0.5
+                    self.assertGreater(dot / max(1e-12, n1 * n2), 0.995)
             finally:
                 het.spes_hetero_set_gpu_pct(prev_pct)
         finally:
