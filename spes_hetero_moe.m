@@ -617,6 +617,7 @@ kernel void moe_expert_update_bucketed(
     simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
+    float eff_lr = up.lr / (float)cnt;
     // Update bias once when tgid.x == 0
     if (tgid.x == 0 && tid < 32) {
         float bgrad = 0.0f;
@@ -626,7 +627,7 @@ kernel void moe_expert_update_bucketed(
             uint slot = task_slot[t0 + t];
             bgrad += (slot == 0) ? dE1_pre[smp * kZDim + gr] : dE2_pre[smp * kZDim + gr];
         }
-        be[gr] -= up.lr * bgrad;
+        be[gr] -= eff_lr * bgrad;
     }
 
     for (uint k0 = 0; k0 < cnt; k0 += 32) {
@@ -672,7 +673,7 @@ kernel void moe_expert_update_bucketed(
     simdgroup_store(acc11, As + (sg_m + 8) * 32 + (sg_n + 8), 32);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float decay = pow(1.0f - up.lr * up.wd, (float)cnt);
+    float decay = 1.0f - eff_lr * up.wd;
     for (uint e = 0; e < 8; e++) {
         uint idx = tid + e * 128;
         uint r = idx >> 5;
@@ -680,7 +681,7 @@ kernel void moe_expert_update_bucketed(
         uint gr = r0 + r;
         uint gc = c0 + c;
         float w = We[gr * kZDim + gc];
-        We[gr * kZDim + gc] = w * decay - up.lr * As[r * 32 + c];
+        We[gr * kZDim + gc] = w * decay - eff_lr * As[r * 32 + c];
     }
 }
 
@@ -733,6 +734,7 @@ kernel void moe_enc_update_gemm(
     simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
+    float eff_lr = up.lr / (float)B;
     if (tgid.x == 0 && tid < 32) {
         uint gr = r0 + tid;
         if (gr < up.row_end) {
@@ -740,7 +742,7 @@ kernel void moe_enc_update_gemm(
             for (uint b = 0; b < B; b++) {
                 bgrad += dZ0_pre[b * kZDim + gr];
             }
-            b_enc[gr] -= up.lr * bgrad;
+            b_enc[gr] -= eff_lr * bgrad;
         }
     }
 
@@ -778,7 +780,7 @@ kernel void moe_enc_update_gemm(
     simdgroup_store(acc11, As + (sg_m + 8) * 32 + (sg_n + 8), 32);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float decay = pow(1.0f - up.lr * up.wd, (float)B);
+    float decay = 1.0f - eff_lr * up.wd;
     for (uint e = 0; e < 8; e++) {
         uint idx = tid + e * 128;
         uint r = idx >> 5;
@@ -787,7 +789,7 @@ kernel void moe_enc_update_gemm(
         uint gc = c0 + c;
         if (gr < up.row_end && gc < K) {
             float w = W_enc[gr * K + gc];
-            W_enc[gr * K + gc] = w * decay - up.lr * As[r * 32 + c];
+            W_enc[gr * K + gc] = w * decay - eff_lr * As[r * 32 + c];
         }
     }
 }
@@ -1853,8 +1855,11 @@ static void hetero_train_minibatch(
                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
 
+        float lr_exp = cur_lr * 4.5f;
+        float lr_enc = cur_lr * 6.0f;
+
         if (n_buckets > 0) {
-            UpdateParamsC up_exp = { cur_lr, WD_VAL, B, Z_DIM, 0, Z_DIM };
+            UpdateParamsC up_exp = { lr_exp, WD_VAL, B, Z_DIM, 0, Z_DIM };
             [enc3 setComputePipelineState:g_pso_exp_upd];
             [enc3 setBuffer:g_exp_w.mtl      offset:0 atIndex:0];
             [enc3 setBuffer:g_exp_b.mtl      offset:0 atIndex:1];
@@ -1882,7 +1887,7 @@ static void hetero_train_minibatch(
 
         if (gpu_enc_rows == Z_DIM) {
             // Pure GPU Encoder Weight Update in the same Command Buffer (zero extra sync!)
-            UpdateParamsC up_enc = { cur_lr, WD_VAL, B, g_in_dim, 0, Z_DIM };
+            UpdateParamsC up_enc = { lr_enc, WD_VAL, B, g_in_dim, 0, Z_DIM };
             [enc3 setComputePipelineState:g_pso_enc_upd];
             [enc3 setBuffer:g_enc_w.mtl      offset:0 atIndex:0];
             [enc3 setBuffer:g_enc_b.mtl      offset:0 atIndex:1];
@@ -1904,7 +1909,7 @@ static void hetero_train_minibatch(
             if (gpu_enc_rows > 0) {
                 cb4 = [g_queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc4 = [cb4 computeCommandEncoder];
-                UpdateParamsC up_enc = { cur_lr, WD_VAL, B, g_in_dim, 0, gpu_enc_rows };
+                UpdateParamsC up_enc = { lr_enc, WD_VAL, B, g_in_dim, 0, gpu_enc_rows };
                 [enc4 setComputePipelineState:g_pso_enc_upd];
                 [enc4 setBuffer:g_enc_w.mtl      offset:0 atIndex:0];
                 [enc4 setBuffer:g_enc_b.mtl      offset:0 atIndex:1];
@@ -1922,11 +1927,12 @@ static void hetero_train_minibatch(
             int n_thr = (rem_rows >= 4) ? 4 : rem_rows;
             pthread_t th[4];
             CpuEncUpdArg uargs[4];
-            float decay_mb = powf(1.0f - cur_lr * WD_VAL, (float)B);
+            float eff_enc_lr = lr_enc / (float)B;
+            float decay_mb = 1.0f - eff_enc_lr * WD_VAL;
             for (int t = 0; t < n_thr; t++) {
                 int rs = (int)gpu_enc_rows + (t * rem_rows) / n_thr;
                 int re = (int)gpu_enc_rows + ((t + 1) * rem_rows) / n_thr;
-                uargs[t] = (CpuEncUpdArg){ rs, re, B, cur_lr, decay_mb, g_ws_dz0_pre.ptr, g_ws_x.ptr };
+                uargs[t] = (CpuEncUpdArg){ rs, re, B, eff_enc_lr, decay_mb, g_ws_dz0_pre.ptr, g_ws_x.ptr };
                 pthread_create(&th[t], NULL, cpu_enc_upd_worker, &uargs[t]);
             }
             for (int t = 0; t < n_thr; t++) pthread_join(th[t], NULL);
