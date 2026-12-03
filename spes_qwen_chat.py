@@ -204,15 +204,20 @@ def run_turn(lib, tok, im_end, max_seq, prompt: str, max_new: int, rep_pen: floa
     print("SPES-Qwen: ", end="", flush=True)
 
     t_gen = time.perf_counter()
+    has_batch = hasattr(lib, "spes_prefill_batch")
     has_kv = hasattr(lib, "spes_forward_kv")
-    last_idx = len(prompt_ids) - 1
-    for pos, tid in enumerate(prompt_ids):
-        if pos >= max_seq - 1:
-            break
-        if has_kv and pos < last_idx and pos < max_seq - 2:
-            lib.spes_forward_kv(tid, pos)
-        else:
-            lib.spes_forward(tid, pos, None)
+    capped_prompt = prompt_ids[: max_seq - 1]
+    if has_batch and len(capped_prompt) > 1:
+        c_pref = (ctypes.c_int * (len(capped_prompt) - 1))(*capped_prompt[:-1])
+        lib.spes_prefill_batch(c_pref, len(capped_prompt) - 1, 0)
+        lib.spes_forward(capped_prompt[-1], len(capped_prompt) - 1, None)
+    else:
+        last_idx = len(capped_prompt) - 1
+        for pos, tid in enumerate(capped_prompt):
+            if has_kv and pos < last_idx and pos < max_seq - 2:
+                lib.spes_forward_kv(tid, pos)
+            else:
+                lib.spes_forward(tid, pos, None)
 
     gen_ids = []
     pos = len(prompt_ids)
@@ -276,6 +281,9 @@ def main():
     if hasattr(lib, "spes_forward_kv"):
         lib.spes_forward_kv.argtypes = [ctypes.c_int, ctypes.c_int]
         lib.spes_forward_kv.restype = ctypes.c_int
+    if hasattr(lib, "spes_prefill_batch"):
+        lib.spes_prefill_batch.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+        lib.spes_prefill_batch.restype = ctypes.c_int
     lib.spes_sample.argtypes = [
         ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_float, ctypes.c_float
     ]

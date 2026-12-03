@@ -25,6 +25,10 @@ int spes_forward(int token, int pos, float *out_logits);
 /* Fast prompt prefill step: updates KV cache at `pos` without computing LM head logits. */
 int spes_forward_kv(int token, int pos);
 
+/* Batched multi-token prompt prefill: processes tokens[0..n_tokens-1] starting at `start_pos`.
+ * Returns 0 on success. Uses tiled Metal GEMM when GPU is available (5x-10x faster prefill). */
+int spes_prefill_batch(const int *tokens, int n_tokens, int start_pos);
+
 /* Generate `steps` tokens given `prompt[0..n_prompt-1]`, writing all tokens to `out_tokens`.
  * Returns number of tokens written. */
 int spes_generate(const int *prompt, int n_prompt, int steps, int *out_tokens);

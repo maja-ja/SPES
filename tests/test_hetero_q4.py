@@ -143,6 +143,19 @@ class TestHeteroQ4Engine(unittest.TestCase):
                     n1 = sum(gpu100_logits[i] * gpu100_logits[i] for i in range(0, vocab, 17)) ** 0.5
                     n2 = sum(het_logits[i] * het_logits[i] for i in range(0, vocab, 17)) ** 0.5
                     self.assertGreater(dot / max(1e-12, n1 * n2), 0.995)
+
+                    # 3. Verify spes_prefill_batch matches token-by-token prefill
+                    het.spes_prefill_batch.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+                    het.spes_prefill_batch.restype = ctypes.c_int
+                    het.spes_hetero_set_gpu_pct(100)
+                    het.spes_reset_kv()
+                    c_pref = (ctypes.c_int * (len(prompt_tokens) - 1))(*prompt_tokens[:-1])
+                    self.assertEqual(het.spes_prefill_batch(c_pref, len(prompt_tokens) - 1, 0), 0)
+                    tok_batch = het.spes_forward(prompt_tokens[-1], last_pos, het_logits)
+                    self.assertEqual(tok_batch, tok100, "Batched prefill mismatch vs token-by-token GPU prefill")
+                    dot_b = sum(gpu100_logits[i] * het_logits[i] for i in range(0, vocab, 17))
+                    nb = sum(het_logits[i] * het_logits[i] for i in range(0, vocab, 17)) ** 0.5
+                    self.assertGreater(dot_b / max(1e-12, n1 * nb), 0.999)
             finally:
                 het.spes_hetero_set_gpu_pct(prev_pct)
         finally:
